@@ -208,6 +208,8 @@ start_t = time.time()
 completed = False
 
 while time.time() - start_t < 900:  # máx 15 min
+    stdin, stdout, stderr = c.exec_command("docker ps -q -f name=n8n-remotionservice | head -n1")
+    cid = stdout.read().decode('utf-8').strip()
     stdin, stdout, stderr = c.exec_command(f"docker logs --tail 12 {cid}")
     logs = stdout.read().decode('utf-8', errors='replace')
     
