@@ -5,8 +5,11 @@ import {
   useVideoConfig,
   Img,
   interpolate,
+  Sequence,
+  Audio,
 } from 'remotion';
 import { SceneSegment, RemotionShortProps } from '../../types';
+import { CaptionLayer } from '../CaptionLayer';
 
 // ─── Deterministic RNG ──────────────────────────────────────────────────────
 function createRng(seed: number) {
@@ -89,7 +92,6 @@ const MatrixStreamColumns: React.FC<{
           >
             {col.chars.map((char, cIdx) => {
               const isHead = cIdx === col.chars.length - 1;
-              const isTail = cIdx === 0;
               const charOpacity = interpolate(cIdx, [0, col.chars.length - 1], [0.15, 1]);
               const charColor = isHead ? '#FFFFFF' : primaryColor;
 
@@ -154,9 +156,22 @@ const BinaryDecodedText: React.FC<{
   );
 };
 
-// ─── Main MatrixCodeRain Composition ────────────────────────────────────────
-export const MatrixCodeRainComposition: React.FC<RemotionShortProps> = ({
-  scenes = [],
+export interface MatrixCodeRainSingleProps {
+  scene: SceneSegment;
+  sceneIndex: number;
+  totalScenes: number;
+  primaryColor?: string;
+  accentColor?: string;
+  format?: 'vertical' | 'horizontal';
+  showWatermark?: boolean;
+  watermarkText?: string;
+}
+
+// ─── Single Matrix Scene View ───────────────────────────────────────────────
+export const MatrixCodeRainSceneSingle: React.FC<MatrixCodeRainSingleProps> = ({
+  scene,
+  sceneIndex,
+  totalScenes,
   primaryColor = '#10B981', // Classic Cyberpunk Matrix Green
   accentColor = '#059669',
   format = 'vertical',
@@ -165,35 +180,16 @@ export const MatrixCodeRainComposition: React.FC<RemotionShortProps> = ({
 }) => {
   const frame = useCurrentFrame();
   const { fps, width, height } = useVideoConfig();
-  const time = frame / fps;
-
-  // Scene timing resolution
-  let accumulatedTime = 0;
-  let activeSceneIndex = 0;
-  let sceneLocalTime = 0;
-  let sceneStartFrame = 0;
-
-  for (let i = 0; i < scenes.length; i++) {
-    const dur = scenes[i].durationSeconds || 5;
-    if (time >= accumulatedTime && time < accumulatedTime + dur) {
-      activeSceneIndex = i;
-      sceneLocalTime = time - accumulatedTime;
-      sceneStartFrame = Math.round(accumulatedTime * fps);
-      break;
-    }
-    accumulatedTime += dur;
-  }
-
-  const currentScene = scenes[activeSceneIndex] || scenes[0] || ({} as SceneSegment);
-  const dur = currentScene.durationSeconds || 5;
+  const dur = scene.durationSeconds || 10;
+  const sceneLocalTime = frame / fps;
   const isLandscape = format === 'horizontal' || width > height;
 
   // Keyframe mechanics
   const terminalEnter = closedFormSpring(sceneLocalTime, 140, 22);
   const decodeProg = Math.min(1, sceneLocalTime / (dur * 0.7));
 
-  const secretMessage = currentScene.captionText || 'ACESSO AUTORIZADO // DADOS CONFIDENCIAIS DESCRIPTOGRAFADOS';
-  const headline = currentScene.letteringLines?.[0]?.text || 'BREACH DETECTED';
+  const secretMessage = scene.captionText || 'ACESSO AUTORIZADO // DADOS CONFIDENCIAIS DESCRIPTOGRAFADOS';
+  const headline = scene.headline || (scene as any).title || (scene.letteringLines?.[0]?.text) || 'PROTOCOLO DE INVASÃO';
 
   // Hex address scroll in the margin
   const hexOffset = Math.floor(frame * 0.8) * 16;
@@ -226,6 +222,9 @@ export const MatrixCodeRainComposition: React.FC<RemotionShortProps> = ({
         }}
       />
 
+      {/* Audio narration */}
+      {scene.audioUrl && <Audio src={scene.audioUrl} />}
+
       {/* ── 2. Top Terminal Bar ── */}
       <div
         style={{
@@ -246,10 +245,10 @@ export const MatrixCodeRainComposition: React.FC<RemotionShortProps> = ({
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <span style={{ color: '#EF4444' }}>● REC</span>
-          <span>root@darktube:~# sh ./inject_payload.sh</span>
+          <span>root@darktube:~# payload_{sceneIndex + 1}.sh</span>
         </div>
         <div style={{ color: 'rgba(255,255,255,0.6)' }}>
-          SEC_LEVEL: 0x{hexOffset.toString(16).toUpperCase()}
+          NÓ #{sceneIndex + 1}/{totalScenes} // 0x{hexOffset.toString(16).toUpperCase()}
         </div>
       </div>
 
@@ -306,7 +305,7 @@ export const MatrixCodeRainComposition: React.FC<RemotionShortProps> = ({
           {/* Headline with Cyber Glow */}
           <div
             style={{
-              fontSize: isLandscape ? '36px' : '32px',
+              fontSize: isLandscape ? '34px' : '30px',
               fontWeight: 900,
               color: '#FFFFFF',
               letterSpacing: '-1px',
@@ -320,9 +319,9 @@ export const MatrixCodeRainComposition: React.FC<RemotionShortProps> = ({
           {/* Decoded Body Text */}
           <div
             style={{
-              fontSize: isLandscape ? '22px' : '20px',
+              fontSize: isLandscape ? '22px' : '19px',
               lineHeight: 1.5,
-              minHeight: '90px',
+              minHeight: '80px',
               color: '#E2E8F0',
             }}
           >
@@ -337,7 +336,7 @@ export const MatrixCodeRainComposition: React.FC<RemotionShortProps> = ({
           {/* Progress bar of decode */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: primaryColor }}>
-              <span>DESCRIPTOGRAFANDO FLUXO DE MEMÓRIA</span>
+              <span>DESCRIPTOGRAFANDO FLUXO</span>
               <span>{Math.round(decodeProg * 100)}%</span>
             </div>
             <div
@@ -363,12 +362,23 @@ export const MatrixCodeRainComposition: React.FC<RemotionShortProps> = ({
         </div>
       </AbsoluteFill>
 
+      {/* ── Word-Level Synchronized Karaoke Subtitles ── */}
+      <div style={{ position: 'absolute', bottom: isLandscape ? '45px' : '75px', left: 0, right: 0, zIndex: 45 }}>
+        <CaptionLayer
+          scene={scene}
+          captionStyle="box"
+          primaryColor={primaryColor}
+          accentColor="#00FF66"
+          format={format}
+        />
+      </div>
+
       {/* ── 4. Brand Watermark ── */}
       {showWatermark && (
         <div
           style={{
             position: 'absolute',
-            bottom: isLandscape ? '20px' : '36px',
+            bottom: isLandscape ? '16px' : '28px',
             left: '50%',
             transform: 'translateX(-50%)',
             display: 'flex',
@@ -378,6 +388,7 @@ export const MatrixCodeRainComposition: React.FC<RemotionShortProps> = ({
             fontSize: '13px',
             fontWeight: 800,
             letterSpacing: '2px',
+            zIndex: 50,
           }}
         >
           <span>⚡</span>
@@ -387,3 +398,64 @@ export const MatrixCodeRainComposition: React.FC<RemotionShortProps> = ({
     </AbsoluteFill>
   );
 };
+
+// ─── Multi-Scene / Composition Wrapper ───────────────────────────────────────
+export const MatrixCodeRainComposition: React.FC<RemotionShortProps> = (props) => {
+  const { fps } = useVideoConfig();
+  const scenes = props.scenes;
+
+  if (!scenes || scenes.length === 0) {
+    const fallbackScene: SceneSegment = {
+      headline: props.headline || 'INVASÃO DE NÚCLEO AUTORIZADA',
+      captionText: props.subheadline || 'Acesso total aos terminais governamentais obtido com sucesso.',
+      durationSeconds: 10,
+    } as any;
+    return (
+      <MatrixCodeRainSceneSingle
+        scene={fallbackScene}
+        sceneIndex={0}
+        totalScenes={1}
+        primaryColor={props.primaryColor || '#10B981'}
+        accentColor={props.accentColor || '#059669'}
+        format={props.format || 'vertical'}
+        showWatermark={props.showWatermark}
+        watermarkText={props.watermarkText || 'CYBER DECRYPTION PROTOCOL'}
+      />
+    );
+  }
+
+  let accumulatedFrames = 0;
+  const totalCount = scenes.length;
+
+  return (
+    <AbsoluteFill style={{ backgroundColor: '#020704' }}>
+      {scenes.map((scene, idx) => {
+        const durSeconds = scene.durationSeconds || 10;
+        const durFrames = Math.max(30, Math.round(durSeconds * fps));
+        const fromFrame = accumulatedFrames;
+        accumulatedFrames += durFrames;
+
+        return (
+          <Sequence
+            key={`matrix_seq_${idx}_${scene.headline || scene.captionText?.slice(0, 10)}`}
+            from={fromFrame}
+            durationInFrames={durFrames}
+          >
+            <MatrixCodeRainSceneSingle
+              scene={scene}
+              sceneIndex={idx}
+              totalScenes={totalCount}
+              primaryColor={props.primaryColor || '#10B981'}
+              accentColor={props.accentColor || '#059669'}
+              format={props.format || 'vertical'}
+              showWatermark={props.showWatermark}
+              watermarkText={props.watermarkText || 'CYBER DECRYPTION PROTOCOL'}
+            />
+          </Sequence>
+        );
+      })}
+    </AbsoluteFill>
+  );
+};
+
+export const MatrixCodeRain = MatrixCodeRainComposition;

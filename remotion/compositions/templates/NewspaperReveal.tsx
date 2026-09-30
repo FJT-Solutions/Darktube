@@ -5,8 +5,11 @@ import {
   useVideoConfig,
   Img,
   interpolate,
+  Sequence,
+  Audio,
 } from 'remotion';
 import { SceneSegment, RemotionShortProps } from '../../types';
+import { CaptionLayer } from '../CaptionLayer';
 
 // ─── Deterministic RNG ──────────────────────────────────────────────────────
 function createRng(seed: number) {
@@ -62,7 +65,7 @@ const EditorRedlineMarkup: React.FC<{
   const currentLength = lineLength * Math.min(1, Math.max(0, progress));
 
   return (
-    <div style={{ position: 'absolute', bottom: '18px', left: '20px', pointerEvents: 'none' }}>
+    <div style={{ position: 'absolute', bottom: '16px', left: '20px', pointerEvents: 'none' }}>
       <svg width="320" height="30" viewBox="0 0 320 30" fill="none">
         <path
           d="M10 20 Q 90 8, 160 22 T 310 14"
@@ -78,9 +81,22 @@ const EditorRedlineMarkup: React.FC<{
   );
 };
 
-// ─── Main NewspaperReveal Composition ───────────────────────────────────────
-export const NewspaperRevealComposition: React.FC<RemotionShortProps> = ({
-  scenes = [],
+export interface NewspaperRevealSingleProps {
+  scene: SceneSegment;
+  sceneIndex: number;
+  totalScenes: number;
+  primaryColor?: string;
+  accentColor?: string;
+  format?: 'vertical' | 'horizontal';
+  showWatermark?: boolean;
+  watermarkText?: string;
+}
+
+// ─── Single Newspaper Scene View ─────────────────────────────────────────────
+export const NewspaperRevealSceneSingle: React.FC<NewspaperRevealSingleProps> = ({
+  scene,
+  sceneIndex,
+  totalScenes,
   primaryColor = '#DC2626', // Red "EXTRA" banner
   accentColor = '#1F2937',
   format = 'vertical',
@@ -89,37 +105,18 @@ export const NewspaperRevealComposition: React.FC<RemotionShortProps> = ({
 }) => {
   const frame = useCurrentFrame();
   const { fps, width, height } = useVideoConfig();
-  const time = frame / fps;
-
-  // Scene timing resolution
-  let accumulatedTime = 0;
-  let activeSceneIndex = 0;
-  let sceneLocalTime = 0;
-  let sceneStartFrame = 0;
-
-  for (let i = 0; i < scenes.length; i++) {
-    const dur = scenes[i].durationSeconds || 5;
-    if (time >= accumulatedTime && time < accumulatedTime + dur) {
-      activeSceneIndex = i;
-      sceneLocalTime = time - accumulatedTime;
-      sceneStartFrame = Math.round(accumulatedTime * fps);
-      break;
-    }
-    accumulatedTime += dur;
-  }
-
-  const currentScene = scenes[activeSceneIndex] || scenes[0] || ({} as SceneSegment);
-  const dur = currentScene.durationSeconds || 5;
+  const dur = scene.durationSeconds || 10;
+  const sceneLocalTime = frame / fps;
   const isLandscape = format === 'horizontal' || width > height;
 
   // 3D Newspaper Throw / Unfold mechanics
   const enterSpring = closedFormSpring(sceneLocalTime, 130, 20);
   const throwScale = 0.65 + enterSpring * 0.35;
-  const throwRot = (1 - enterSpring) * -18;
-  const throwTranslateY = (1 - enterSpring) * 120;
+  const throwRot = (1 - enterSpring) * -16;
+  const throwTranslateY = (1 - enterSpring) * 110;
 
-  const headline = currentScene.letteringLines?.[0]?.text || 'ESCÂNDALO REVELADO';
-  const articleBody = currentScene.captionText || 'Documentos vazados revelam a verdade oculta por décadas pelas autoridades governamentais.';
+  const headline = scene.headline || (scene as any).title || (scene.letteringLines?.[0]?.text) || 'ESCÂNDALO REVELADO';
+  const articleBody = scene.captionText || 'Documentos vazados revelam a verdade oculta por décadas pelas autoridades governamentais.';
 
   return (
     <AbsoluteFill
@@ -137,13 +134,16 @@ export const NewspaperRevealComposition: React.FC<RemotionShortProps> = ({
         }}
       />
 
+      {/* Audio narration */}
+      {scene.audioUrl && <Audio src={scene.audioUrl} />}
+
       {/* ── 2. The Broadsheet Newspaper Card ── */}
       <AbsoluteFill
         style={{
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          padding: isLandscape ? '0 80px' : '0 20px',
+          padding: isLandscape ? '0 80px' : '0 16px',
           zIndex: 30,
         }}
       >
@@ -154,8 +154,8 @@ export const NewspaperRevealComposition: React.FC<RemotionShortProps> = ({
             backgroundColor: '#F4EEDB', // Authentic aged newsprint paper color
             color: '#1C1917',
             borderRadius: '6px',
-            boxShadow: '0 30px 80px rgba(0,0,0,0.9), 0 0 20px rgba(0,0,0,0.4)',
-            padding: isLandscape ? '32px 36px' : '28px 22px',
+            boxShadow: '0 30px 80px rgba(0,0,0,0.92), 0 0 20px rgba(0,0,0,0.4)',
+            padding: isLandscape ? '32px 36px' : '26px 20px',
             transform: `perspective(1200px) rotateX(4deg) rotate(${throwRot}deg) translateY(${throwTranslateY}px) scale(${throwScale})`,
             position: 'relative',
             overflow: 'hidden',
@@ -183,7 +183,7 @@ export const NewspaperRevealComposition: React.FC<RemotionShortProps> = ({
               flexDirection: 'column',
               alignItems: 'center',
               borderBottom: '4px double #1C1917',
-              paddingBottom: '12px',
+              paddingBottom: '10px',
             }}
           >
             <div
@@ -192,19 +192,19 @@ export const NewspaperRevealComposition: React.FC<RemotionShortProps> = ({
                 color: '#FFFFFF',
                 padding: '4px 18px',
                 fontWeight: 900,
-                fontSize: '14px',
+                fontSize: '13px',
                 letterSpacing: '3px',
                 textTransform: 'uppercase',
                 marginBottom: '8px',
                 boxShadow: '0 2px 6px rgba(0,0,0,0.3)',
               }}
             >
-              EXTRA ★ EDIÇÃO ESPECIAL
+              EXTRA ★ EDIÇÃO {sceneIndex + 1}/{totalScenes}
             </div>
             <h1
               style={{
                 margin: 0,
-                fontSize: isLandscape ? '56px' : '44px',
+                fontSize: isLandscape ? '56px' : '42px',
                 fontWeight: 900,
                 textTransform: 'uppercase',
                 letterSpacing: '2px',
@@ -227,18 +227,18 @@ export const NewspaperRevealComposition: React.FC<RemotionShortProps> = ({
                 fontFamily: 'Montserrat, sans-serif',
               }}
             >
-              <span>VOL. CXLII Nº 48.910</span>
-              <span>WASHINGTON, D.C. — QUINTA-FEIRA</span>
+              <span>VOL. CXLII Nº {48900 + sceneIndex * 15}</span>
+              <span>ARQUIVO DESCLASSIFICADO</span>
               <span>PREÇO: 25¢</span>
             </div>
           </div>
 
           {/* Main Headline */}
-          <div style={{ marginTop: '16px', textAlign: 'center' }}>
+          <div style={{ marginTop: '14px', textAlign: 'center' }}>
             <h2
               style={{
                 margin: 0,
-                fontSize: isLandscape ? '44px' : '36px',
+                fontSize: isLandscape ? '42px' : '32px',
                 fontWeight: 900,
                 lineHeight: 1.15,
                 textTransform: 'uppercase',
@@ -252,27 +252,27 @@ export const NewspaperRevealComposition: React.FC<RemotionShortProps> = ({
           {/* Columns & Media Layout */}
           <div
             style={{
-              marginTop: '18px',
+              marginTop: '16px',
               display: 'flex',
-              gap: '20px',
+              gap: '18px',
               borderTop: '1px solid #1C1917',
-              paddingTop: '16px',
+              paddingTop: '14px',
               position: 'relative',
             }}
           >
             {/* Embedded Halftone Image if available */}
-            {currentScene.imageUrl && (
+            {scene.imageUrl && (
               <div
                 style={{
                   width: '42%',
-                  height: '180px',
+                  height: '170px',
                   overflow: 'hidden',
                   border: '1px solid #1C1917',
                   filter: 'grayscale(1) contrast(1.4)',
                 }}
               >
                 <Img
-                  src={currentScene.imageUrl}
+                  src={scene.imageUrl}
                   style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                 />
               </div>
@@ -283,7 +283,7 @@ export const NewspaperRevealComposition: React.FC<RemotionShortProps> = ({
               <p
                 style={{
                   margin: 0,
-                  fontSize: isLandscape ? '19px' : '17px',
+                  fontSize: isLandscape ? '18px' : '16px',
                   lineHeight: 1.45,
                   fontWeight: 600,
                   textAlign: 'justify',
@@ -302,12 +302,23 @@ export const NewspaperRevealComposition: React.FC<RemotionShortProps> = ({
         </div>
       </AbsoluteFill>
 
+      {/* ── Word-Level Synchronized Karaoke Subtitles ── */}
+      <div style={{ position: 'absolute', bottom: isLandscape ? '45px' : '65px', left: 0, right: 0, zIndex: 45 }}>
+        <CaptionLayer
+          scene={scene}
+          captionStyle="box"
+          primaryColor={primaryColor}
+          accentColor="#FFE600"
+          format={format}
+        />
+      </div>
+
       {/* ── 3. Brand Watermark ── */}
       {showWatermark && (
         <div
           style={{
             position: 'absolute',
-            bottom: isLandscape ? '16px' : '32px',
+            bottom: isLandscape ? '14px' : '22px',
             left: '50%',
             transform: 'translateX(-50%)',
             color: 'rgba(255,255,255,0.5)',
@@ -324,3 +335,64 @@ export const NewspaperRevealComposition: React.FC<RemotionShortProps> = ({
     </AbsoluteFill>
   );
 };
+
+// ─── Multi-Scene / Composition Wrapper ───────────────────────────────────────
+export const NewspaperRevealComposition: React.FC<RemotionShortProps> = (props) => {
+  const { fps } = useVideoConfig();
+  const scenes = props.scenes;
+
+  if (!scenes || scenes.length === 0) {
+    const fallbackScene: SceneSegment = {
+      headline: props.headline || 'O ESCÂNDALO QUE DERRUBOU O GOVERNO',
+      captionText: props.subheadline || 'Documentos vazados revelam a verdade oculta por décadas pelas autoridades.',
+      durationSeconds: 10,
+    } as any;
+    return (
+      <NewspaperRevealSceneSingle
+        scene={fallbackScene}
+        sceneIndex={0}
+        totalScenes={1}
+        primaryColor={props.primaryColor || '#DC2626'}
+        accentColor={props.accentColor || '#1F2937'}
+        format={props.format || 'vertical'}
+        showWatermark={props.showWatermark}
+        watermarkText={props.watermarkText || 'THE DAILY GAZETTE // SPECIAL EDITION'}
+      />
+    );
+  }
+
+  let accumulatedFrames = 0;
+  const totalCount = scenes.length;
+
+  return (
+    <AbsoluteFill style={{ backgroundColor: '#111317' }}>
+      {scenes.map((scene, idx) => {
+        const durSeconds = scene.durationSeconds || 10;
+        const durFrames = Math.max(30, Math.round(durSeconds * fps));
+        const fromFrame = accumulatedFrames;
+        accumulatedFrames += durFrames;
+
+        return (
+          <Sequence
+            key={`news_seq_${idx}_${scene.headline || scene.captionText?.slice(0, 10)}`}
+            from={fromFrame}
+            durationInFrames={durFrames}
+          >
+            <NewspaperRevealSceneSingle
+              scene={scene}
+              sceneIndex={idx}
+              totalScenes={totalCount}
+              primaryColor={props.primaryColor || '#DC2626'}
+              accentColor={props.accentColor || '#1F2937'}
+              format={props.format || 'vertical'}
+              showWatermark={props.showWatermark}
+              watermarkText={props.watermarkText || 'THE DAILY GAZETTE // SPECIAL EDITION'}
+            />
+          </Sequence>
+        );
+      })}
+    </AbsoluteFill>
+  );
+};
+
+export const NewspaperReveal = NewspaperRevealComposition;
