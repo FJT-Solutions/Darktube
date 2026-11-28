@@ -209,7 +209,9 @@ export async function removeChromaGreenToPng(opts: ChromaCutoutOptions): Promise
 
     const sim = Math.min(0.6, Math.max(0.08, Number(opts.similarity ?? 0.28)));
     const blend = Math.min(0.4, Math.max(0.02, Number(opts.blend ?? 0.1)));
-    const despillFilter = opts.despill === false ? '' : ',despill=type=green:mix=0.45:expand=0';
+    // despill runs on every pixel, not just the edges: it turned green/yellow clothing grey or orange
+    // and greyed pale skin, so it is opt-in now (the prompts already ask for no green spill)
+    const despillFilter = opts.despill === true ? ',despill=type=green:mix=0.45:expand=0' : '';
     const keyFilter = `colorkey=0x00FF00:${sim}:${blend}${despillFilter},format=rgba`;
 
     const outPng = path.join(tempDir, 'cutout_rgba.png');

@@ -946,6 +946,7 @@ export async function renderHtmlSvgVideoMcp(input: RenderHtmlSvgInput) {
         totalFrames: rendered.totalFrames,
         palette: rendered.palette,
         motionCheck: rendered.motionCheck,
+        audioQa: rendered.audioQa,
         timelineIssues: rendered.timelineIssues,
         renderDurationMs: rendered.renderDurationMs,
         renderDurationLabel: rendered.renderDurationLabel,
@@ -1859,3 +1860,5 @@ export async function flowCreditPlanMcp(input: {
       : {}),
   };
 }
+
+export { sfxSearchMcp } from '@/lib/mcp/sfx-tools';

@@ -73,3 +73,6 @@ __pycache__/
 # Cached 3D models downloaded dynamically from CC0 libraries (Poly Haven / Poly Pizza)
 public/threejs-engine/models/*
 !public/threejs-engine/models/.gitkeep
+
+# Local CC0 SFX catalog index (points to local reference paths) & upload URL cache
+/data/sfx-library/

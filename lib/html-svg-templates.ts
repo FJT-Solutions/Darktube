@@ -38,6 +38,7 @@ import {
   build3dStageHtml,
   buildDefault3dStageScenes,
   type Stage3DCameraConfig,
+  type Stage3DIntentionalSilence,
   type Stage3DLayer,
   type Stage3DSfx,
 } from './html-svg-3d-stage';
@@ -126,6 +127,10 @@ export interface HtmlSvgSceneInput {
   lockTiming?: boolean;
   /** Sound effects placed relative to the scene start (html_svg_3d_stage) */
   sfx?: Stage3DSfx[];
+  /** Scene ambience track(s) checked against scene duration in audio QA */
+  ambience?: Stage3DSfx | Stage3DSfx[];
+  /** Intentional silence windows so >600ms quiet intervals are not flagged by audio QA */
+  intentionalSilences?: Stage3DIntentionalSilence[];
   /** What the frame must show (who, where, facing what, holding what): read by the staging preview critic */
   staging?: string;
 }
@@ -143,6 +148,8 @@ export interface HtmlSvgProjectSpec {
   styleMood?: WhatIfStyleMood;
   visualStyle?: WhatIfVisualStyle;
   words?: WhatIfWordTiming[];
+  /** Global intentional silence windows (startSec/endSec) for non-blocking audio QA */
+  intentionalSilences?: Stage3DIntentionalSilence[];
   customHtml?: string;
   durationSec?: number;
 }
@@ -217,6 +224,8 @@ type NormalizedHtmlSvgScene = Required<
     | 'layers'
     | 'space'
     | 'sfx'
+    | 'ambience'
+    | 'intentionalSilences'
     | 'staging'
   >
 > &
@@ -254,6 +263,8 @@ type NormalizedHtmlSvgScene = Required<
     | 'layers'
     | 'space'
     | 'sfx'
+    | 'ambience'
+    | 'intentionalSilences'
     | 'staging'
   >;
 
@@ -342,6 +353,9 @@ function normalizeScenes(spec: HtmlSvgProjectSpec): NormalizedHtmlSvgScene[] {
     camera: sc.camera,
     layers: sc.layers,
     space: sc.space,
+    sfx: sc.sfx,
+    ambience: sc.ambience,
+    intentionalSilences: sc.intentionalSilences,
     speaker: String(sc.speaker || ''),
     lockTiming: !!sc.lockTiming,
   }));

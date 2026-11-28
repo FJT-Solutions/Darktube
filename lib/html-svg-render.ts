@@ -7,6 +7,12 @@ import { findBrowserExecutable } from './browser-executable';
 import { ffmpegBin } from './flow-assemble';
 import { formatDeliveryDuration } from './render-timing';
 import { inspectRenderedVideo, type MotionCheckResult } from './motion-checks';
+import {
+  checkRenderedAudioQa,
+  type AudioAmbienceSceneTrackInput,
+  type AudioQaReport,
+  type AudioTimeRange,
+} from './audio-qa';
 import { searchWikimediaImages } from './threejs-asset-hub';
 import { auditContactSheetWithCritic, type VisualCriticReport } from './visual-critic';
 import {
@@ -50,6 +56,7 @@ export interface HtmlSvgRenderResult {
   totalFrames: number;
   palette: string[];
   motionCheck: MotionCheckResult;
+  audioQa?: AudioQaReport;
   criticReport?: VisualCriticReport;
   timelineIssues: { errors: string[]; warnings: string[] };
   renderDurationMs: number;
@@ -175,36 +182,79 @@ export async function enrichEditorialMedia(
 }
 
 /**
- * Mixes per-scene sound effects (scene.sfx, times relative to the retimed cut) over the narration track.
+ * Mixes per-scene sound effects and ambience beds (scene.sfx / scene.ambience, times relative to the retimed cut)
+ * over the narration track, returning resolved ambience track metadata for non-blocking audio QA.
  */
 async function mixSceneSfx(
   videoPath: string,
   scenes: HtmlSvgSceneInput[],
   cuts: Array<{ start: number; end: number }>,
   assetDir: string,
-  durationSec: number
-): Promise<void> {
-  const items: Array<{ file: string; atMs: number; volume: number }> = [];
+  durationSec: number,
+  mixAudioToVideo: boolean
+): Promise<AudioAmbienceSceneTrackInput[]> {
+  const items: Array<{ file: string; atMs: number; volume: number; loop: boolean; maxDurSec?: number }> = [];
+  const ambienceTracks: AudioAmbienceSceneTrackInput[] = [];
+
   for (let i = 0; i < scenes.length && i < cuts.length; i++) {
-    for (const fx of scenes[i].sfx || []) {
+    const rawAmb = scenes[i].ambience;
+    const ambList = Array.isArray(rawAmb) ? rawAmb : rawAmb ? [rawAmb] : [];
+    const combined = [
+      ...(scenes[i].sfx || []),
+      ...ambList.map((a) => ({ ...a, kind: 'ambience' as const })),
+    ];
+
+    for (const fx of combined) {
       if (!fx?.url) continue;
       let file = fx.url.startsWith('file://') ? fx.url.replace(/^file:\/\//, '') : fx.url;
       if (/^https?:\/\//i.test(file)) {
-        const res = await fetch(file, { signal: AbortSignal.timeout(20_000) });
-        if (!res.ok) continue;
-        file = path.join(assetDir, `sfx_${items.length}${path.extname(new URL(fx.url).pathname) || '.mp3'}`);
-        fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+        const res = await fetch(file, { signal: AbortSignal.timeout(20_000) }).catch(() => null);
+        if (res?.ok) {
+          file = path.join(assetDir, `sfx_${items.length}${path.extname(new URL(fx.url).pathname) || '.mp3'}`);
+          fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+        }
       }
-      if (!fs.existsSync(file)) continue;
-      const at = cuts[i].start + Math.max(0, Number(fx.atSec) || 0);
+      const existsLocal = fs.existsSync(file);
+      if (fx.kind === 'ambience') {
+        ambienceTracks.push({
+          sceneIndex: i + 1,
+          sceneTitle: scenes[i].title || `Cena ${i + 1}`,
+          sceneStartSec: cuts[i].start,
+          sceneEndSec: cuts[i].end,
+          trackUrl: fx.url,
+          resolvedFilePath: existsLocal ? file : undefined,
+          atSec: fx.atSec,
+          endSec: fx.endSec,
+          durationSec: fx.durationSec,
+          loop: fx.loop,
+        });
+      }
+      if (!existsLocal || !mixAudioToVideo) continue;
+      const relStart = Math.max(0, Number(fx.atSec) || 0);
+      const at = cuts[i].start + relStart;
       if (at >= durationSec) continue;
-      items.push({ file, atMs: Math.round(at * 1000), volume: Math.max(0, Math.min(2, Number(fx.volume ?? 0.8))) });
+      const targetSceneEnd =
+        fx.endSec !== undefined && Number.isFinite(Number(fx.endSec))
+          ? Math.min(durationSec, cuts[i].start + Math.max(relStart, Number(fx.endSec)))
+          : cuts[i].end;
+      const maxDurSec = fx.loop ? Math.max(0.05, targetSceneEnd - at) : undefined;
+      items.push({
+        file,
+        atMs: Math.round(at * 1000),
+        volume: Math.max(0, Math.min(2, Number(fx.volume ?? 0.8))),
+        loop: Boolean(fx.loop),
+        maxDurSec,
+      });
     }
   }
-  if (!items.length) return;
+
+  if (!items.length || !mixAudioToVideo) return ambienceTracks;
   const tmpOut = videoPath.replace(/\.mp4$/i, '_sfx.mp4');
-  const inputs = items.flatMap((it) => ['-i', it.file]);
-  const chains = items.map((it, k) => `[${k + 1}:a]adelay=${it.atMs}|${it.atMs},volume=${it.volume}[s${k}]`);
+  const inputs = items.flatMap((it) => (it.loop ? ['-stream_loop', '-1', '-i', it.file] : ['-i', it.file]));
+  const chains = items.map((it, k) => {
+    const trimPart = it.loop && it.maxDurSec ? `atrim=0:${it.maxDurSec.toFixed(3)},asetpts=PTS-STARTPTS,` : '';
+    return `[${k + 1}:a]${trimPart}adelay=${it.atMs}|${it.atMs},volume=${it.volume}[s${k}]`;
+  });
   const filter = `${chains.join(';')};[0:a]${items.map((_, k) => `[s${k}]`).join('')}amix=inputs=${items.length + 1}:normalize=0:duration=first[a]`;
   await runExec(
     ffmpegBin(),
@@ -212,6 +262,31 @@ async function mixSceneSfx(
     { timeout: 120_000, windowsHide: true }
   );
   fs.renameSync(tmpOut, videoPath);
+  return ambienceTracks;
+}
+
+function collectIntentionalSilences(
+  spec: HtmlSvgProjectSpec,
+  cuts: Array<{ start: number; end: number }>
+): AudioTimeRange[] {
+  const out: AudioTimeRange[] = [];
+  for (const g of spec.intentionalSilences || []) {
+    const startSec = Number(g.startSec ?? g.atSec ?? 0);
+    const endSec = g.endSec !== undefined ? Number(g.endSec) : startSec + Math.max(0, Number(g.durSec) || 0);
+    if (endSec > startSec) out.push({ startSec, endSec, reason: g.reason });
+  }
+  const scenes = spec.scenes || [];
+  for (let i = 0; i < scenes.length && i < cuts.length; i++) {
+    const scStart = cuts[i].start;
+    for (const s of scenes[i].intentionalSilences || []) {
+      const startSec =
+        s.startSec !== undefined ? Number(s.startSec) : scStart + Math.max(0, Number(s.atSec) || 0);
+      const endSec =
+        s.endSec !== undefined ? Number(s.endSec) : startSec + Math.max(0, Number(s.durSec) || 0);
+      if (endSec > startSec) out.push({ startSec, endSec, reason: s.reason });
+    }
+  }
+  return out;
 }
 
 /**
@@ -245,6 +320,7 @@ export async function renderHtmlSvgToMp4(opts: HtmlSvgRenderOptions): Promise<Ht
 
   const totalFrames = Math.max(1, Math.round(compiled.durationSec * compiled.fps));
   let generatedContactSheetPath: string | undefined;
+  let audioQa: AudioQaReport | undefined;
   let blankFramesDetected = 0;
   let scenesSampled = 0;
 
@@ -432,10 +508,53 @@ export async function renderHtmlSvgToMp4(opts: HtmlSvgRenderOptions): Promise<Ht
     ff.stdin.end();
     await ffDone;
 
-    if (hasAudioFile && sceneCuts.length > 0) {
-      await mixSceneSfx(opts.outputPath, enrichedSpec.scenes || [], sceneCuts, assetDir, compiled.durationSec).catch((e) => {
+    const effectiveCuts: Array<{ start: number; end: number }> =
+      sceneCuts.length > 0
+        ? sceneCuts
+        : (() => {
+            let cur = 0;
+            return (enrichedSpec.scenes || []).map((sc) => {
+              const d = Math.max(0.5, Number(sc.durationSec) || 4);
+              const c = { start: cur, end: Math.min(compiled.durationSec, cur + d) };
+              cur += d;
+              return c;
+            });
+          })();
+
+    const hasSceneAudioItems = (enrichedSpec.scenes || []).some(
+      (sc) => (Array.isArray(sc.sfx) && sc.sfx.length > 0) || Boolean(sc.ambience)
+    );
+    let ambienceTracks: AudioAmbienceSceneTrackInput[] = [];
+    if (effectiveCuts.length > 0 && (hasAudioFile || hasSceneAudioItems)) {
+      ambienceTracks = await mixSceneSfx(
+        opts.outputPath,
+        enrichedSpec.scenes || [],
+        effectiveCuts,
+        assetDir,
+        compiled.durationSec,
+        hasAudioFile || hasSceneAudioItems
+      ).catch((e) => {
         console.warn(`[HTML+SVG Render] SFX ignorados: ${e?.message || e}`);
+        return [];
       });
+    }
+
+    if (hasAudioFile || hasSceneAudioItems || enrichedSpec.preset === 'html_svg_3d_stage') {
+      try {
+        audioQa = checkRenderedAudioQa(opts.outputPath, {
+          ffmpegPath: ffmpegBin(),
+          intentionalSilences: collectIntentionalSilences(enrichedSpec, effectiveCuts),
+          ambienceTracks,
+        });
+        if (audioQa.status === 'needs_review') {
+          for (const w of audioQa.warnings) {
+            console.warn(`[HTML+SVG Audio QA] ⚠️ ${w}`);
+            compiled.timelineIssues.warnings.push(`[Audio QA] ${w}`);
+          }
+        }
+      } catch (qaErr: any) {
+        console.warn(`[HTML+SVG Audio QA] Aviso não-bloqueante ao inspecionar áudio: ${qaErr?.message || qaErr}`);
+      }
     }
   } finally {
     await browser.close().catch(() => {});
@@ -472,6 +591,7 @@ export async function renderHtmlSvgToMp4(opts: HtmlSvgRenderOptions): Promise<Ht
     totalFrames,
     palette: compiled.palette,
     motionCheck,
+    audioQa,
     criticReport,
     timelineIssues: compiled.timelineIssues,
     renderDurationMs,
