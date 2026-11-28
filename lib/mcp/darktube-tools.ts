@@ -1573,11 +1573,13 @@ export async function renderDarkClipMcp(input: RenderDarkClipInput) {
   const callbackUrl = `${DARKTUBE_BASE_URL}/api/webhooks/production-complete`;
 
   let renderedVideoUrl = '';
+  let renderBase = '';
   let lastError: Error | null = null;
 
   for (const base of CANDIDATE_URLS) {
     const cleanBase = base.replace(/\/+$/, '');
     const endpoint = `${cleanBase}/render`;
+    renderBase = cleanBase;
 
     // The Remotion server answers 503 while it re-bundles after a deploy; wait for it instead of failing.
     for (let bundleWait = 0; bundleWait < 8; bundleWait++) {
@@ -1626,6 +1628,21 @@ export async function renderDarkClipMcp(input: RenderDarkClipInput) {
 
   if (!renderedVideoUrl) {
     throw new Error(`Falha ao renderizar clipe no Remotion Server: ${lastError?.message || 'Nenhum servidor respondeu'}`);
+  }
+
+  // The Remotion container has no persistent volume: its output is wiped on every deploy.
+  // Copy the MP4 into storage_files (same store as the cleaned source) so the link survives.
+  const renderedFileName = renderedVideoUrl.split('/storage/').pop()?.split('?')[0];
+  if (renderedFileName) {
+    try {
+      const mp4 = await fetch(`${renderBase}/storage/${renderedFileName}`, { signal: AbortSignal.timeout(120000) });
+      if (!mp4.ok) throw new Error(`HTTP ${mp4.status}`);
+      const storedPath = await uploadMediaFile(Buffer.from(await mp4.arrayBuffer()), renderedFileName, 'video/mp4');
+      renderedVideoUrl = `${DARKTUBE_BASE_URL}${storedPath}`;
+      console.log(`[MCP DarkTube DarkClips] MP4 salvo no storage persistente: ${renderedVideoUrl}`);
+    } catch (persistErr: any) {
+      console.warn(`[MCP DarkTube DarkClips] Não consegui salvar o MP4 no storage (${persistErr.message}); link do Remotion é temporário.`);
+    }
   }
 
   let localFileResult: any = null;
