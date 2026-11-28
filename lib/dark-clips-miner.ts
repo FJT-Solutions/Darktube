@@ -349,6 +349,11 @@ export function scoreOf(c: MinedCandidate, m: DarkClipMiner): number {
   return Math.round(c.views * (1 + eng * 10));
 }
 
+/** YouTube blocks downloads from the VPS IP unless cookies are configured. */
+export function serverCanDownloadYouTube(): boolean {
+  return Boolean(process.env.YOUTUBE_COOKIES && process.env.YOUTUBE_COOKIES.trim().length > 10);
+}
+
 const runningMiners = new Set<string>();
 
 export interface MinerRunReport {
@@ -443,9 +448,9 @@ export async function runMiner(idOrName: string, opts: { render?: boolean; maxRe
       const max = Math.max(0, Math.min(opts.maxRenders ?? miner.renders_per_run ?? 1, 5));
       const { rows: next } = await pool.query(
         `SELECT * FROM public.dark_clips_mined
-         WHERE miner_id = $1 AND status IN ('new','approved')
+         WHERE miner_id = $1 AND status IN ('new','approved') AND (platform <> 'youtube' OR $3)
          ORDER BY (status = 'approved') DESC, score DESC LIMIT $2`,
-        [miner.id, max]
+        [miner.id, max, serverCanDownloadYouTube()]
       );
       for (const cand of next) {
         report.rendered.push(await renderCandidate(miner, cand));
@@ -481,7 +486,7 @@ export async function runMiner(idOrName: string, opts: { render?: boolean; maxRe
 
 /** Renders one mined candidate with the miner's layout and posting defaults. */
 export async function renderCandidate(miner: DarkClipMiner, cand: any) {
-  await pool.query(`UPDATE public.dark_clips_mined SET status = 'rendering', updated_at = NOW() WHERE id = $1`, [cand.id]);
+  await pool.query(`UPDATE public.dark_clips_mined SET status = 'rendering', error_message = NULL, updated_at = NOW() WHERE id = $1`, [cand.id]);
   try {
     const { renderDarkClipMcp } = await import('@/lib/mcp/darktube-tools');
     const pd = miner.post_defaults || {};

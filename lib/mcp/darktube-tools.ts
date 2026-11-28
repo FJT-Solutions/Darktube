@@ -1473,12 +1473,35 @@ export async function renderDarkClipMcp(input: RenderDarkClipInput) {
     !videoUrlOrLink.includes('/api/storage/') &&
     !/\.(mp4|webm|mov|jpg|jpeg|png)$/i.test(videoUrlOrLink)
   ) {
+    let ingestReason = '';
     try {
       console.log(`[MCP DarkTube DarkClips] Ingestão de link externo: ${videoUrlOrLink}`);
       const dl = await VideoCaptureService.downloadFromUrl(videoUrlOrLink);
       if (dl.videoPath && fs.existsSync(dl.videoPath)) localSourcePath = dl.videoPath;
+      else if (dl.isFallback) ingestReason = 'só as miniaturas vieram (download do vídeo bloqueado)';
     } catch (ingestErr: any) {
-      console.warn(`[MCP DarkTube DarkClips] Ingestão externa falhou (${ingestErr.message}), mantendo URL original.`);
+      ingestReason = ingestErr.message;
+    }
+    // A page link (YouTube/Instagram/TikTok) is not playable media: Remotion would fail after minutes.
+    if (!localSourcePath) {
+      const ytHint = /youtu\.?be/i.test(videoUrlOrLink)
+        ? ' O YouTube bloqueia downloads vindos do IP da VPS; configure YOUTUBE_COOKIES no servidor ou mande o MP4 já baixado (/api/storage/...).'
+        : '';
+      throw new Error(`Não consegui baixar o vídeo do link no servidor (${ingestReason || 'sem arquivo de vídeo'}).${ytHint}`);
+    }
+  } else if (/^(https?:\/\/[^/]+)?\/api\/storage\/.+\.(mp4|webm|mov)$/i.test(videoUrlOrLink) || /^https?:.*\.(mp4|webm|mov)$/i.test(videoUrlOrLink)) {
+    // Direct media (e.g. a clip downloaded on a residential IP and uploaded to storage): pull it so Borda-Zero/Face-Guard run.
+    try {
+      const mediaUrl = videoUrlOrLink.startsWith('http') ? videoUrlOrLink : `${DARKTUBE_BASE_URL}${videoUrlOrLink}`;
+      const res = await fetch(mediaUrl, { signal: AbortSignal.timeout(180_000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const baseTmp = process.env.NODE_ENV === 'production' ? '/app/tmp' : path.join(process.cwd(), 'tmp');
+      if (!fs.existsSync(baseTmp)) fs.mkdirSync(baseTmp, { recursive: true });
+      const dlPath = path.join(baseTmp, `direct_${Date.now()}.mp4`);
+      fs.writeFileSync(dlPath, Buffer.from(await res.arrayBuffer()));
+      localSourcePath = dlPath;
+    } catch (dlErr: any) {
+      console.warn(`[MCP DarkTube DarkClips] Não consegui baixar a mídia direta (${dlErr.message}); seguindo sem limpeza.`);
     }
   } else if (!videoUrlOrLink.startsWith('http') && /\.(mp4|webm|mov|mkv)$/i.test(videoUrlOrLink) && fs.existsSync(videoUrlOrLink)) {
     localSourcePath = path.resolve(videoUrlOrLink);

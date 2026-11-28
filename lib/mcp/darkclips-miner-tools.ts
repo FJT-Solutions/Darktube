@@ -12,6 +12,7 @@ import {
   setCandidateStatus,
   renderCandidate,
   ensureMinerTables,
+  serverCanDownloadYouTube,
 } from '@/lib/dark-clips-miner';
 import { resolveDefaultUserId } from '@/lib/mcp/darktube-tools';
 import { pool } from '@/lib/db-client';
@@ -136,8 +137,9 @@ export async function darkClipsMinerMcp(args: any) {
         ? await pool.query(`SELECT * FROM public.dark_clips_mined WHERE miner_id = $1 AND id = ANY($2::uuid[])`, [miner.id, ids])
         : await pool.query(
             `SELECT * FROM public.dark_clips_mined WHERE miner_id = $1 AND status IN ('new','approved')
+               AND (platform <> 'youtube' OR $3)
              ORDER BY (status = 'approved') DESC, score DESC LIMIT $2`,
-            [miner.id, Math.max(1, Math.min(args?.maxRenders || 1, 5))]
+            [miner.id, Math.max(1, Math.min(args?.maxRenders || 1, 5)), serverCanDownloadYouTube()]
           );
       const rendered = [];
       for (const cand of rows) rendered.push(await renderCandidate(miner, cand));
