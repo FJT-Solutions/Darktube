@@ -1463,6 +1463,8 @@ export async function renderDarkClipMcp(input: RenderDarkClipInput) {
                   `[MCP DarkTube DarkClips] Face-Guard: rosto em ${report.faceSeconds}s de ${report.duration}s, sobraria pouco; vídeo mantido inteiro.`
                 );
               }
+            } else if (removeFaces) {
+              console.log(`[MCP DarkTube DarkClips] Face-Guard: nenhum rosto encontrado (${report.samples} quadros analisados).`);
             }
             faceGuard = {
               faceIntervals: report.faceIntervals,
@@ -1577,37 +1579,49 @@ export async function renderDarkClipMcp(input: RenderDarkClipInput) {
     const cleanBase = base.replace(/\/+$/, '');
     const endpoint = `${cleanBase}/render`;
 
-    try {
-      console.log(`[MCP DarkTube DarkClips] Despachando para Remotion em ${endpoint}...`);
-      const attempt = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          compositionId: 'DarkClipsVideo',
-          historyId,
-          callbackUrl,
-          inputProps,
-          durationInFrames,
-        }),
-        signal: AbortSignal.timeout(300000),
-      });
+    // The Remotion server answers 503 while it re-bundles after a deploy; wait for it instead of failing.
+    for (let bundleWait = 0; bundleWait < 8; bundleWait++) {
+      try {
+        console.log(`[MCP DarkTube DarkClips] Despachando para Remotion em ${endpoint}...`);
+        const attempt = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            compositionId: 'DarkClipsVideo',
+            historyId,
+            callbackUrl,
+            inputProps,
+            durationInFrames,
+          }),
+          signal: AbortSignal.timeout(300000),
+        });
 
-      if (attempt.ok) {
-        const result = await attempt.json();
-        const rawVideoUrl = result.videoUrl || result.url || result.outputUrl || '';
-        renderedVideoUrl = rawVideoUrl.startsWith('http')
-          ? rawVideoUrl
-          : `${DARKTUBE_BASE_URL}${rawVideoUrl.startsWith('/') ? '' : '/'}${rawVideoUrl}`;
-        console.log(`[MCP DarkTube DarkClips] Render concluído com sucesso: ${renderedVideoUrl}`);
+        if (attempt.ok) {
+          const result = await attempt.json();
+          const rawVideoUrl = result.videoUrl || result.url || result.outputUrl || '';
+          renderedVideoUrl = rawVideoUrl.startsWith('http')
+            ? rawVideoUrl
+            : `${DARKTUBE_BASE_URL}${rawVideoUrl.startsWith('/') ? '' : '/'}${rawVideoUrl}`;
+          console.log(`[MCP DarkTube DarkClips] Render concluído com sucesso: ${renderedVideoUrl}`);
+          break;
+        } else {
+          const txt = await attempt.text().catch(() => attempt.statusText);
+          console.warn(`[MCP DarkTube DarkClips] Candidato ${cleanBase} falhou HTTP ${attempt.status}: ${txt}`);
+          lastError = new Error(`HTTP ${attempt.status} em ${cleanBase}: ${String(txt).slice(0, 200)}`);
+          if (attempt.status === 503) {
+            await new Promise((r) => setTimeout(r, 15000));
+            continue;
+          }
+          break;
+        }
+      } catch (err: any) {
+        // Keep the most informative error (an HTTP answer) over later unreachable fallbacks.
+        if (!lastError || !lastError.message.startsWith('HTTP ')) lastError = err;
+        console.warn(`[MCP DarkTube DarkClips] Falha ao conectar em ${cleanBase}: ${err.message}`);
         break;
-      } else {
-        const txt = await attempt.text().catch(() => attempt.statusText);
-        console.warn(`[MCP DarkTube DarkClips] Candidato ${cleanBase} falhou HTTP ${attempt.status}: ${txt}`);
       }
-    } catch (err: any) {
-      lastError = err;
-      console.warn(`[MCP DarkTube DarkClips] Falha ao conectar em ${cleanBase}: ${err.message}`);
     }
+    if (renderedVideoUrl) break;
   }
 
   if (!renderedVideoUrl) {
