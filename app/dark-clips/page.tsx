@@ -393,6 +393,7 @@ export default function DarkClipsPage() {
     cropBottom: 0,
     panY: 0,
     panX: 0,
+    stageHeight: 1180,
   });
 
   const [background, setBackground] = useState({
@@ -889,6 +890,7 @@ export default function DarkClipsPage() {
         cropBottom: preset.video_placement.crop_bottom ?? preset.video_placement.cropBottom ?? v.cropBottom,
         panY: preset.video_placement.pan_y ?? preset.video_placement.panY ?? v.panY,
         panX: preset.video_placement.pan_x ?? preset.video_placement.panX ?? v.panX,
+        stageHeight: preset.video_placement.stage_height ?? preset.video_placement.stageHeight ?? v.stageHeight,
       }));
     }
     if (preset.background_style) {
@@ -1341,7 +1343,7 @@ export default function DarkClipsPage() {
           ...v,
           cropTop: calculatedCropTop,
           cropBottom: calculatedCropBottom,
-          aspectRatio: d.aspect_ratio || "16:9",
+          aspectRatio: v.aspectRatio === "stage" ? "stage" : (d.aspect_ratio || "16:9"),
           fitMode: "cover",
           autoCrop: true,
         }));
@@ -1392,7 +1394,7 @@ export default function DarkClipsPage() {
         ...v,
         cropTop: typeof dc.crop_top === "number" ? dc.crop_top : 22,
         cropBottom: typeof dc.crop_bottom === "number" ? dc.crop_bottom : 0,
-        aspectRatio: dc.aspect_ratio || "16:9",
+        aspectRatio: v.aspectRatio === "stage" ? "stage" : (dc.aspect_ratio || "16:9"),
         fitMode: "cover",
         autoCrop: true,
       }));
@@ -3039,6 +3041,30 @@ export default function DarkClipsPage() {
                           </Button>
                         ))}
                       </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={videoPlacement.aspectRatio === "stage" ? "default" : "outline"}
+                        onClick={() => setVideoPlacement((v) => ({ ...v, aspectRatio: "stage", fitMode: "cover" }))}
+                        className="w-full text-xs h-7 font-bold"
+                      >
+                        Tela cheia (zoom 9:16)
+                      </Button>
+                      {videoPlacement.aspectRatio === "stage" && (
+                        <div className="space-y-1 pt-1">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="text-[11px] text-muted-foreground">Altura do palco</span>
+                            <span className="text-[10px] font-mono text-primary font-bold">{videoPlacement.stageHeight || 1180}px</span>
+                          </div>
+                          <Slider
+                            value={[Math.min(1700, Math.max(400, videoPlacement.stageHeight || 1180))]}
+                            min={400}
+                            max={1700}
+                            step={10}
+                            onValueChange={([stageHeight]) => setVideoPlacement((v) => ({ ...v, stageHeight }))}
+                          />
+                        </div>
+                      )}
                     </div>
 
                     {/* Posição Y da Moldura */}
@@ -4956,7 +4982,7 @@ export default function DarkClipsPage() {
                                         ...v,
                                         cropTop: typeof dc.crop_top === 'number' ? dc.crop_top : v.cropTop,
                                         cropBottom: typeof dc.crop_bottom === 'number' ? dc.crop_bottom : v.cropBottom,
-                                        aspectRatio: dc.aspect_ratio || v.aspectRatio,
+                                        aspectRatio: v.aspectRatio === "stage" ? "stage" : (dc.aspect_ratio || v.aspectRatio),
                                         fitMode: "cover",
                                       }));
                                     } else {

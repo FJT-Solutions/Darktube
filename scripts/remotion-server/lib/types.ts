@@ -247,6 +247,8 @@ export interface DarkClipPreset {
     panY?: number
     pan_x?: number // -50 to 50 percentage
     panX?: number
+    stage_height?: number // px, when aspectRatio is 'stage' (tela cheia)
+    stageHeight?: number
   }
   background_style: {
     type?: 'black' | 'blur' | 'gradient' | 'color' | 'white' | 'neon' | 'zinc'

@@ -31,6 +31,8 @@ import { replaceVideoAudio, replaceProjectAudio } from '@/lib/flow-audio-replace
 import { getUserApiKey, getDarkClipPresets } from '@/lib/database';
 import { VideoCaptureService } from '@/lib/video-capture';
 import { sanitizeVideo } from '@/lib/video-sanitizer';
+import { detectCleanCameraBox, cropToCleanBox, probeVideo, type CleanBox } from '@/lib/dark-clips-autocrop';
+import { analyzeCleanSegments, cutToKeepIntervals } from '@/lib/dark-clips-faceguard';
 import { uploadMediaFile } from '@/lib/storage';
 import { generateAiRemodelForClip } from '@/app/api/dark-clips/remodel-ai/route';
 import { pool } from '@/lib/db-client';
@@ -1292,6 +1294,14 @@ export interface RenderDarkClipInput {
     borderRadius?: number;
     scale?: number;
   };
+  /** Borda-Zero: cut white/black borders and the original creator card before rendering (default true). */
+  autoCleanBorders?: boolean;
+  /** Face-Guard: drop the stretches where a human face shows up (default true). */
+  removeFaces?: boolean;
+  /** Trim burned-in caption bands sitting on the top/bottom of the footage (default true; ignored with cleanBox). */
+  removeBurnedCaptions?: boolean;
+  /** Manual clean area in source pixels; overrides the auto detector (e.g. to also drop burned-in text). */
+  cleanBox?: { x: number; y: number; width: number; height: number };
   durationInSeconds?: number;
   downloadLocal?: boolean;
   outputDir?: string;
@@ -1309,7 +1319,10 @@ export async function renderDarkClipMcp(input: RenderDarkClipInput) {
     layoutName,
     headline: headlineInput,
     videoPlacement: placementInput,
-    durationInSeconds = 15,
+    autoCleanBorders = true,
+    removeFaces = true,
+    removeBurnedCaptions = true,
+    cleanBox: cleanBoxInput,
     downloadLocal = true,
     outputDir = './midia/criativos',
     preferredFileName,
@@ -1370,8 +1383,9 @@ export async function renderDarkClipMcp(input: RenderDarkClipInput) {
   const footer = selectedPreset?.footer_style || {};
   const arrowsList = selectedPreset?.arrows_list || [];
 
-  // 2. Ingestão de Mídia (Link Externo de Reels/TikTok ou Mídia Local/Storage)
+  // 2. Ingestão de Mídia (Link Externo de Reels/TikTok, arquivo local ou Storage)
   let sourceVideoUrl = videoUrlOrLink;
+  let localSourcePath = '';
   if (
     videoUrlOrLink.startsWith('http') &&
     !videoUrlOrLink.includes('/api/storage/') &&
@@ -1380,19 +1394,118 @@ export async function renderDarkClipMcp(input: RenderDarkClipInput) {
     try {
       console.log(`[MCP DarkTube DarkClips] Ingestão de link externo: ${videoUrlOrLink}`);
       const dl = await VideoCaptureService.downloadFromUrl(videoUrlOrLink);
-      if (dl.videoPath && fs.existsSync(dl.videoPath)) {
-        const baseTmp = process.env.NODE_ENV === 'production' ? '/app/tmp' : path.join(process.cwd(), 'tmp');
-        const sanitizedDir = path.join(baseTmp, 'sanitized_clips');
-        if (!fs.existsSync(sanitizedDir)) fs.mkdirSync(sanitizedDir, { recursive: true });
-        const sanitizedPath = path.join(sanitizedDir, `sanitized_${path.basename(dl.videoPath)}`);
-        await sanitizeVideo(dl.videoPath, sanitizedPath);
-
-        const fileBuffer = fs.readFileSync(sanitizedPath);
-        const filename = `clip_${Date.now()}_${Math.random().toString(36).substring(7)}.mp4`;
-        sourceVideoUrl = await uploadMediaFile(fileBuffer, filename, 'video/mp4');
-      }
+      if (dl.videoPath && fs.existsSync(dl.videoPath)) localSourcePath = dl.videoPath;
     } catch (ingestErr: any) {
       console.warn(`[MCP DarkTube DarkClips] Ingestão externa falhou (${ingestErr.message}), mantendo URL original.`);
+    }
+  } else if (!videoUrlOrLink.startsWith('http') && /\.(mp4|webm|mov|mkv)$/i.test(videoUrlOrLink) && fs.existsSync(videoUrlOrLink)) {
+    localSourcePath = path.resolve(videoUrlOrLink);
+  }
+
+  // 2b. Sanitização + Borda-Zero (corta bordas brancas/pretas e o card do criador original no pixel)
+  let appliedCleanBox: CleanBox | null = null;
+  let sourceDuration = 0;
+  let keepIntervals: [number, number][] | null = null;
+  let faceGuard: {
+    faceIntervals: [number, number][];
+    removedSeconds: number;
+    keptIntervals: [number, number][] | null;
+    captionBands: { y0: number; y1: number; coverage: number }[];
+    captionTrimmed: boolean;
+  } | null = null;
+  if (localSourcePath) {
+    try {
+      const baseTmp = process.env.NODE_ENV === 'production' ? '/app/tmp' : path.join(process.cwd(), 'tmp');
+      const sanitizedDir = path.join(baseTmp, 'sanitized_clips');
+      if (!fs.existsSync(sanitizedDir)) fs.mkdirSync(sanitizedDir, { recursive: true });
+      const stem = path.basename(localSourcePath).replace(/\.[^.]+$/, '');
+      const sanitizedPath = path.join(sanitizedDir, `sanitized_${stem}_${Date.now()}.mp4`);
+      await sanitizeVideo(localSourcePath, sanitizedPath);
+      let finalPath = sanitizedPath;
+
+      try {
+        const probe = await probeVideo(sanitizedPath);
+        sourceDuration = probe.duration;
+        if (cleanBoxInput) {
+          const x = Math.max(0, Math.min(Math.round(cleanBoxInput.x), probe.width - 2));
+          const y = Math.max(0, Math.min(Math.round(cleanBoxInput.y), probe.height - 2));
+          appliedCleanBox = {
+            x,
+            y,
+            width: Math.min(Math.round(cleanBoxInput.width), probe.width - x) & ~1,
+            height: Math.min(Math.round(cleanBoxInput.height), probe.height - y) & ~1,
+            sourceWidth: probe.width,
+            sourceHeight: probe.height,
+            trimmed: true,
+          };
+        } else if (autoCleanBorders) {
+          appliedCleanBox = await detectCleanCameraBox(sanitizedPath);
+        }
+
+        // 2c. Face-Guard + legenda queimada: analisa só dentro da área limpa.
+        const scanCaptions = removeBurnedCaptions && !cleanBoxInput;
+        if (removeFaces || scanCaptions) {
+          try {
+            const report = await analyzeCleanSegments(sanitizedPath, appliedCleanBox);
+            let captionTrimmed = false;
+            if (scanCaptions && report.suggestedBox) {
+              appliedCleanBox = { ...report.suggestedBox, sourceWidth: probe.width, sourceHeight: probe.height, trimmed: true };
+              captionTrimmed = true;
+            }
+            let removedSeconds = 0;
+            if (removeFaces && report.faceIntervals.length) {
+              // Clip centred on a person: cutting the faces would leave too little, so keep it whole.
+              if (report.keepSeconds >= Math.max(3, report.duration * 0.3)) {
+                keepIntervals = report.keepIntervals;
+                removedSeconds = Math.round((report.duration - report.keepSeconds) * 100) / 100;
+              } else {
+                console.warn(
+                  `[MCP DarkTube DarkClips] Face-Guard: rosto em ${report.faceSeconds}s de ${report.duration}s, sobraria pouco; vídeo mantido inteiro.`
+                );
+              }
+            }
+            faceGuard = {
+              faceIntervals: report.faceIntervals,
+              removedSeconds,
+              keptIntervals: keepIntervals,
+              captionBands: report.captionBands,
+              captionTrimmed,
+            };
+          } catch (fgErr: any) {
+            console.warn(`[MCP DarkTube DarkClips] ${fgErr.message}; seguindo sem Face-Guard/legenda.`);
+          }
+        }
+
+        if (appliedCleanBox?.trimmed) {
+          const cleanPath = sanitizedPath.replace(/\.mp4$/, '_bordazero.mp4');
+          finalPath = await cropToCleanBox(sanitizedPath, cleanPath, appliedCleanBox);
+          console.log(
+            `[MCP DarkTube DarkClips] Borda-Zero: ${appliedCleanBox.sourceWidth}x${appliedCleanBox.sourceHeight} -> ` +
+              `${appliedCleanBox.width}x${appliedCleanBox.height} (x:${appliedCleanBox.x}, y:${appliedCleanBox.y})`
+          );
+        }
+      } catch (cropErr: any) {
+        appliedCleanBox = null;
+        console.warn(`[MCP DarkTube DarkClips] Borda-Zero falhou (${cropErr.message}), seguindo com o vídeo sanitizado.`);
+      }
+
+      if (keepIntervals?.length) {
+        try {
+          const facelessPath = finalPath.replace(/\.mp4$/, '_faceless.mp4');
+          finalPath = await cutToKeepIntervals(finalPath, facelessPath, keepIntervals);
+          sourceDuration = keepIntervals.reduce((acc, [s, e]) => acc + (e - s), 0);
+          console.log(`[MCP DarkTube DarkClips] Face-Guard: ${faceGuard?.removedSeconds}s com rosto removidos (${keepIntervals.length} trechos mantidos).`);
+        } catch (cutErr: any) {
+          if (faceGuard) faceGuard.removedSeconds = 0;
+          console.warn(`[MCP DarkTube DarkClips] Corte dos trechos com rosto falhou (${cutErr.message}), seguindo com o vídeo inteiro.`);
+        }
+      }
+
+      const fileBuffer = fs.readFileSync(finalPath);
+      const filename = `clip_${Date.now()}_${Math.random().toString(36).substring(7)}.mp4`;
+      sourceVideoUrl = await uploadMediaFile(fileBuffer, filename, 'video/mp4');
+    } catch (ingestErr: any) {
+      console.warn(`[MCP DarkTube DarkClips] Sanitização/upload falhou (${ingestErr.message}), mantendo a fonte original.`);
     }
   }
 
@@ -1427,10 +1540,22 @@ export async function renderDarkClipMcp(input: RenderDarkClipInput) {
   if (placementInput?.borderRadius !== undefined) videoPlacement.borderRadius = placementInput.borderRadius;
   if (placementInput?.scale !== undefined) videoPlacement.scale = placementInput.scale;
 
+  // Vídeo já chega limpo: sem corte percentual extra nem o auto-crop do servidor Remotion por cima.
+  if (appliedCleanBox) {
+    if (placementInput?.cropTop === undefined) videoPlacement.cropTop = 0;
+    if (placementInput?.cropBottom === undefined) videoPlacement.cropBottom = 0;
+    (videoPlacement as any).autoCrop = false;
+  }
+
+  // Duração: a do vídeo real (o servidor Remotion usa max(pedida, detectada), então 15s fixos esticavam clipes curtos).
+  const durationInSeconds =
+    input.durationInSeconds ?? (sourceDuration > 0 ? Math.min(sourceDuration, 180) : 15);
+
   // 4. Montar os inputProps da composição DarkClipsVideo
   const inputProps = {
     videoUrl: sourceVideoUrl,
     durationInSeconds,
+    muted: false,
     profileHeader,
     headline,
     videoPlacement,
@@ -1442,7 +1567,7 @@ export async function renderDarkClipMcp(input: RenderDarkClipInput) {
   };
 
   const historyId = `darkclip_mcp_${Date.now()}`;
-  const durationInFrames = Math.round(durationInSeconds * 30);
+  const durationInFrames = Math.max(1, Math.floor(durationInSeconds * 30));
   const callbackUrl = `${DARKTUBE_BASE_URL}/api/webhooks/production-complete`;
 
   let renderedVideoUrl = '';
@@ -1500,7 +1625,9 @@ export async function renderDarkClipMcp(input: RenderDarkClipInput) {
     layoutName: selectedPreset?.name || layoutName || 'Layout Padrão',
     videoUrl: renderedVideoUrl,
     localFile: localFileResult?.filePath || null,
-    durationSeconds,
+    durationSeconds: durationInSeconds,
+    cleanBox: appliedCleanBox,
+    faceGuard,
     headline: {
       mainText: headline.mainText,
       subText: headline.subText,

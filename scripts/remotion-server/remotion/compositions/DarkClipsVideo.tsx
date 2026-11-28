@@ -209,6 +209,7 @@ export const DarkClipsVideoComposition: React.FC<DarkClipsVideoProps> = ({
     pan_y,
     panX = 0,
     pan_x,
+    stageHeight = 1180,
     videoWidth: propVidWidth,
     videoHeight: propVidHeight,
     videoAspectRatio: propVidAspect,
@@ -221,6 +222,8 @@ export const DarkClipsVideoComposition: React.FC<DarkClipsVideoProps> = ({
   const activePanX = pan_x ?? panX ?? 0;
 
   const hasCrop = (activeCropTop > 0 || activeCropBottom > 0);
+  // 'stage' = Tela cheia (Estilo 2): moldura na largura total com altura fixa de palco, vídeo em cover.
+  const isStageFill = aspectRatio === 'stage';
   const isContain = activeFitMode === 'contain' && !hasCrop;
 
   // Quando há crop definido (top ou bottom), isola o conteúdo ativo e ajusta o zoom/shift
@@ -257,7 +260,9 @@ export const DarkClipsVideoComposition: React.FC<DarkClipsVideoProps> = ({
   let containerWidth = maxAllowedWidth;
   let containerHeight = Math.round(containerWidth / resolvedFrameAspect);
 
-  if (containerHeight > maxAllowedHeight) {
+  if (isStageFill) {
+    containerHeight = Math.round(Math.max(400, Math.min(1700, stageHeight || 1180)));
+  } else if (containerHeight > maxAllowedHeight) {
     containerHeight = maxAllowedHeight;
     containerWidth = Math.round(containerHeight * resolvedFrameAspect);
   }
@@ -641,7 +646,7 @@ export const DarkClipsVideoComposition: React.FC<DarkClipsVideoProps> = ({
                 style={{
                   width: '100%',
                   height: '100%',
-                  objectFit: hasCrop ? 'cover' : (isContain ? 'contain' : (activeFitMode === 'cover' ? 'cover' : 'contain')),
+                  objectFit: hasCrop || isStageFill ? 'cover' : (isContain ? 'contain' : (activeFitMode === 'cover' ? 'cover' : 'contain')),
                   borderRadius: `${borderRadius}px`,
                   transform: `scale(${totalZoom}) translate(${activePanX}%, ${totalPanY}%)`,
                   transformOrigin: 'center center',

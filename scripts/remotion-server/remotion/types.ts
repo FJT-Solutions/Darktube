@@ -374,7 +374,8 @@ export interface DarkClipsVideoProps {
     scale?: number; // 50 - 100 percentage
     borderRadius?: number; // px
     hasShadow?: boolean;
-    aspectRatio?: string; // 'auto' | '1:1' | '4:5' | '9:16' | '16:9' | '4:3'
+    aspectRatio?: string; // 'auto' | '1:1' | '4:5' | '9:16' | '16:9' | '4:3' | 'stage' (tela cheia)
+    stageHeight?: number; // px height of the frame when aspectRatio is 'stage'
     fitMode?: 'contain' | 'cover';
     fit_mode?: 'contain' | 'cover';
     zoom?: number; // 100 - 250 percentage
