@@ -1,0 +1,9 @@
+{
+  "cortesmania1": {
+    "label": "CortesMania",
+    "captionColor": "00E5FF",
+    "wordsPerCaption": 3,
+    "cta": { "title": "SIGA O CANAL", "sub": "Novos cortes todo dia" },
+    "minGapHours": 6
+  }
+}

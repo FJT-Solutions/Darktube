@@ -1,0 +1,79 @@
+{
+  "version": "1.0.0",
+  "descricao": "Mapeamento desacoplado de Canais/Perfis -> Templates/Skills do DarkTube",
+  "atualizado_em": "2026-11-27",
+  "canais": [
+    {
+      "id": "cortesmania_tiktok",
+      "rede": "tiktok",
+      "perfil_cdp": "tiktok_conta",
+      "nome_publico": "@cortesmania03",
+      "nicho": "Mistério, suspense urbano, histórias de alto impacto e curiosidades reais",
+      "templates_ativos": [
+        "darktube-illustrated-2d-story",
+        "cuts-worker",
+        "cartoon-3d-short"
+      ],
+      "formato_preferencial": {
+        "aspect": "9:16",
+        "duracao_minima_segundos": 61,
+        "duracao_maxima_segundos": 75,
+        "taxa_quadros": 30,
+        "zona_segura": {
+          "bottom": 280,
+          "right": 80,
+          "left": 40,
+          "top": 120
+        },
+        "monetizacao": "tiktok_creator_rewards"
+      }
+    },
+    {
+      "id": "achados_reels",
+      "rede": "instagram",
+      "perfil_cdp": "instagram_contademo",
+      "nome_publico": "@contademo",
+      "nicho": "Culinária viral, restauração prática, reviews de produtos e ofertas",
+      "templates_ativos": [
+        "receita-viral",
+        "produto-tiktok-shop",
+        "antes-depois-restauracao"
+      ],
+      "formato_preferencial": {
+        "aspect": "9:16",
+        "duracao_minima_segundos": 30,
+        "duracao_maxima_segundos": 45,
+        "taxa_quadros": 30,
+        "cta_tipo": "comente_palavra_direct",
+        "zona_segura": {
+          "bottom": 220,
+          "right": 60,
+          "left": 40,
+          "top": 100
+        },
+        "monetizacao": "afiliados_e_infoproduto"
+      }
+    },
+    {
+      "id": "darktube_cinema_yt",
+      "rede": "youtube",
+      "perfil_cdp": "darktube_yt",
+      "nome_publico": "DarkTube Cinema",
+      "nicho": "Documentários históricos e contos completos contínuos",
+      "templates_ativos": [
+        "complete-history-studio",
+        "darktube-illustrated-2d-story",
+        "doc-investigativo-longo"
+      ],
+      "formato_preferencial": {
+        "aspect": "16:9",
+        "duracao_minima_segundos": 480,
+        "duracao_maxima_segundos": 900,
+        "taxa_quadros": 30,
+        "resolucao": "1920x1080",
+        "estrutura": "5_atos",
+        "monetizacao": "youtube_adsense"
+      }
+    }
+  ]
+}
