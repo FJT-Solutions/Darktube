@@ -1699,6 +1699,28 @@ export async function renderDarkClipMcp(input: RenderDarkClipInput) {
           break;
         }
       } catch (err: any) {
+        // Long clips outlive Node fetch's 300s headers timeout while the server keeps rendering:
+        // the server writes darkclip_<historyId>.mp4 when done, so wait for that file instead of failing.
+        const code = err?.cause?.code || err?.code || '';
+        if (/HEADERS_TIMEOUT|BODY_TIMEOUT|TimeoutError|ABORT/i.test(`${code} ${err?.name}`)) {
+          console.warn(`[MCP DarkTube DarkClips] Render em ${cleanBase} passou de 5 min; aguardando o MP4 aparecer no storage...`);
+          const fileUrl = `${cleanBase}/storage/darkclip_${historyId}.mp4`;
+          const deadline = Date.now() + 25 * 60_000;
+          while (Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 10_000));
+            const head = await fetch(fileUrl, { method: 'HEAD', signal: AbortSignal.timeout(15_000) }).catch(() => null);
+            if (head?.ok) {
+              renderedVideoUrl = `/storage/darkclip_${historyId}.mp4`;
+              break;
+            }
+          }
+          if (renderedVideoUrl) {
+            console.log(`[MCP DarkTube DarkClips] Render concluído (via storage): ${fileUrl}`);
+            break;
+          }
+          lastError = new Error(`Render em ${cleanBase} não terminou em 30 min (${code || err.message})`);
+          break;
+        }
         // Keep the most informative error (an HTTP answer) over later unreachable fallbacks.
         if (!lastError || !lastError.message.startsWith('HTTP ')) lastError = err;
         console.warn(`[MCP DarkTube DarkClips] Falha ao conectar em ${cleanBase}: ${err.message}`);
