@@ -13,7 +13,7 @@ const execPromise = promisify(exec);
  * Resolve local standalone binary inside Dokploy/Docker containers,
  * or fallback to global system PATH when running in local dev.
  */
-function getYtDlpPath(): string {
+export function getYtDlpPath(): string {
     // Check common locations in Docker/standalone and Windows local Python Scripts
     const possiblePaths = [
         path.join(process.cwd(), 'yt-dlp'),

@@ -32,6 +32,7 @@ import {
   searchAndDownload3dAssetsMcp,
 } from '../lib/mcp/flow-advanced-tools';
 import { DARKTUBE_SFX_SEARCH_TOOL_SCHEMA, sfxSearchMcp } from '../lib/mcp/sfx-tools';
+import { DARKCLIP_POST_SCHEMA, DARKCLIPS_MINER_TOOL_SCHEMA, darkClipsMinerMcp } from '../lib/mcp/darkclips-miner-tools';
 
 const server = new Server(
   {
@@ -334,11 +335,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             downloadLocal: { type: 'boolean', description: 'Se true, baixa o MP4 para o disco local', default: true },
             outputDir: { type: 'string', default: './midia/criativos' },
             preferredFileName: { type: 'string', description: 'Nome customizado para o MP4' },
+            post: DARKCLIP_POST_SCHEMA,
           },
           required: ['videoUrlOrLink'],
         },
       },
       DARKTUBE_SFX_SEARCH_TOOL_SCHEMA,
+      DARKCLIPS_MINER_TOOL_SCHEMA,
     ],
   };
 });
@@ -415,6 +418,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case 'darktube_render_darkclip':
       case 'darktube_create_darkclip':
         result = await renderDarkClipMcp(args as any);
+        break;
+
+      case 'darktube_darkclips_miner':
+        result = await darkClipsMinerMcp(args as any);
         break;
 
       default:

@@ -14,6 +14,14 @@ export async function register() {
       logger.warn('Aviso ao iniciar agendador DarkClips:', schedErr)
     }
 
+    // Mineradores DarkClips por perfil (só rodam os ativos com run_every_hours > 0)
+    try {
+      const { startMinerDaemon } = await import('@/lib/dark-clips-miner')
+      startMinerDaemon()
+    } catch (minerErr) {
+      logger.warn('Aviso ao iniciar mineradores DarkClips:', minerErr)
+    }
+
     // Suppress unhandled noisy socket aborts from browser video scrubbing/cancels
     process.on('uncaughtException', (err: any) => {
       if (err?.code === 'ECONNRESET' || err?.message === 'aborted' || err?.code === 'ERR_STREAM_PREMATURE_CLOSE') {

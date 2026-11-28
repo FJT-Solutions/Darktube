@@ -28,7 +28,7 @@ import { createFlowProject, updateFlowProject } from '@/lib/flow-projects';
 import { createFlowJob, getFlowAgentState, normalizeStorageReference } from '@/lib/flow-jobs';
 import { assembleFlowProject } from '@/lib/flow-assemble';
 import { replaceVideoAudio, replaceProjectAudio } from '@/lib/flow-audio-replace';
-import { getUserApiKey, getDarkClipPresets } from '@/lib/database';
+import { getUserApiKey, getDarkClipPresets, saveDarkClipPost } from '@/lib/database';
 import { VideoCaptureService } from '@/lib/video-capture';
 import { sanitizeVideo } from '@/lib/video-sanitizer';
 import { detectCleanCameraBox, cropToCleanBox, probeVideo, type CleanBox } from '@/lib/dark-clips-autocrop';
@@ -1306,6 +1306,88 @@ export interface RenderDarkClipInput {
   downloadLocal?: boolean;
   outputDir?: string;
   preferredFileName?: string;
+  /** Posting queue: the rendered MP4 becomes a dark_clips_posts row (default enqueue=true). */
+  post?: DarkClipPostInput;
+}
+
+export interface DarkClipPostInput {
+  /** false skips the queue entirely (default true). */
+  enqueue?: boolean;
+  title?: string;
+  caption?: string;
+  hashtags?: string[];
+  /** Platforms to publish on (e.g. ["instagram","tiktok"]). Empty = stays as 'rendered', waiting for manual scheduling. */
+  targetAccounts?: string[];
+  /** Account ids per platform, or "all" (same shape as the /dark-clips scheduler). */
+  accountMap?: Record<string, string | string[]>;
+  facebookPageId?: string;
+  /** ISO date; with targetAccounts the post becomes 'scheduled'. */
+  scheduledAt?: string;
+  /** With targetAccounts, publish right after the render. */
+  dispatchNow?: boolean;
+  /** Free tag of who produced it (e.g. miner profile id). */
+  origin?: Record<string, any>;
+}
+
+/**
+ * Writes the MCP render into dark_clips_posts so the scheduler/dispatcher can pick it up.
+ * Without targetAccounts it never publishes: it shows up as 'rendered' in /dark-clips for manual scheduling.
+ */
+async function enqueueDarkClipPost(args: {
+  userId: string;
+  videoUrl: string;
+  sourceLink: string;
+  layoutName: string;
+  headline: { mainText?: string; subText?: string };
+  remodelData: any;
+  post: DarkClipPostInput;
+}) {
+  const { userId, videoUrl, sourceLink, layoutName, headline, remodelData, post } = args;
+  const targets = (post.targetAccounts || []).map((t) => String(t).trim().toLowerCase()).filter(Boolean);
+  const wantsSchedule = targets.length > 0 && (post.dispatchNow || post.scheduledAt);
+  const scheduledAt = post.dispatchNow ? new Date() : post.scheduledAt ? new Date(post.scheduledAt) : null;
+  if (scheduledAt && Number.isNaN(scheduledAt.getTime())) {
+    throw new Error(`post.scheduledAt inválido: "${post.scheduledAt}" (use ISO 8601, ex: 2026-11-29T18:00:00-03:00).`);
+  }
+
+  const saved = await saveDarkClipPost({
+    user_id: userId,
+    title: post.title || headline.mainText || 'Dark Clip',
+    rendered_video_url: videoUrl,
+    remodel_data: {
+      source: 'mcp',
+      source_url: sourceLink,
+      layout_name: layoutName,
+      headline_main: headline.mainText,
+      headline_sub: headline.subText,
+      post_caption: post.caption || remodelData?.post_caption || undefined,
+      hashtags: post.hashtags || remodelData?.hashtags || [],
+      facebook_page_id: post.facebookPageId,
+      selected_accounts_by_platform: post.accountMap,
+      dispatch_now: Boolean(post.dispatchNow),
+      origin: post.origin,
+    },
+    scheduled_at: wantsSchedule && scheduledAt ? scheduledAt.toISOString() : undefined,
+    status: wantsSchedule ? 'scheduled' : 'rendered',
+    target_accounts: targets,
+  } as any);
+
+  if (wantsSchedule) {
+    // Same path as the /dark-clips schedule route: the daemon dispatches when scheduled_at is due.
+    import('@/lib/dark-clips-scheduler')
+      .then(({ checkDueScheduledPosts }) => checkDueScheduledPosts())
+      .catch(() => {});
+  }
+
+  return {
+    postId: saved.id,
+    status: saved.status,
+    scheduledAt: saved.scheduled_at || null,
+    targetAccounts: targets,
+    note: wantsSchedule
+      ? 'Post agendado: o scheduler do DarkTube publica quando o horário chegar.'
+      : 'Post salvo como "rendered" na fila do /dark-clips, sem redes de destino: nada será publicado até alguém agendar.',
+  };
 }
 
 /**
@@ -1651,9 +1733,30 @@ export async function renderDarkClipMcp(input: RenderDarkClipInput) {
     localFileResult = await downloadCreativeToLocal(renderedVideoUrl, outputDir, preferredFileName || defaultName);
   }
 
+  const resolvedLayoutName = selectedPreset?.name || layoutName || 'Layout Padrão';
+  let queuedPost: any = null;
+  if (input.post?.enqueue !== false) {
+    try {
+      queuedPost = await enqueueDarkClipPost({
+        userId,
+        videoUrl: renderedVideoUrl,
+        sourceLink: videoUrlOrLink,
+        layoutName: resolvedLayoutName,
+        headline,
+        remodelData,
+        post: input.post || {},
+      });
+      console.log(`[MCP DarkTube DarkClips] Post ${queuedPost.postId} criado na fila (${queuedPost.status}).`);
+    } catch (queueErr: any) {
+      queuedPost = { error: queueErr.message };
+      console.warn(`[MCP DarkTube DarkClips] Não consegui criar o post na fila: ${queueErr.message}`);
+    }
+  }
+
   return {
     success: true,
-    layoutName: selectedPreset?.name || layoutName || 'Layout Padrão',
+    layoutName: resolvedLayoutName,
+    queuedPost,
     videoUrl: renderedVideoUrl,
     localFile: localFileResult?.filePath || null,
     durationSeconds: durationInSeconds,
