@@ -26,6 +26,7 @@ import {
   Users
 } from "lucide-react";
 import { CloudAuthModal } from "@/components/cloud-auth-modal";
+import { SocialAgentPanel } from "@/components/social-agent-panel";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -268,6 +269,9 @@ export function SocialConnections() {
           </Button>
         </div>
       </div>
+
+      {/* Painel do Agente Social Residencial (Extensão + Agente Local + Arquivamento) */}
+      <SocialAgentPanel />
 
       {/* Grid de Plataformas e Multi-Contas */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">

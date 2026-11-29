@@ -27,15 +27,31 @@ export async function checkDueScheduledPosts(): Promise<number> {
 
   try {
     // Recupera eventuais posts que ficaram em 'publishing' órfãos há mais de 15 minutos se o processo reiniciou
+    // (ignora posts que possuem jobs ativos aguardando a Extensão Residencial em social_agent_jobs)
     const { rows: recoveredPosts } = await pool.query(
-      `UPDATE public.dark_clips_posts
+      `UPDATE public.dark_clips_posts p
        SET status = 'scheduled',
            error_message = 'Reiniciado automaticamente pelo scheduler após timeout'
-       WHERE status = 'publishing'
-         AND scheduled_at IS NOT NULL
-         AND scheduled_at < NOW() - INTERVAL '15 minutes'
+       WHERE p.status = 'publishing'
+         AND p.scheduled_at IS NOT NULL
+         AND p.scheduled_at < NOW() - INTERVAL '15 minutes'
+         AND NOT EXISTS (
+           SELECT 1 FROM public.social_agent_jobs j
+            WHERE j.post_id = p.id AND j.status IN ('pending', 'running')
+         )
        RETURNING remodel_data`
-    );
+    ).catch(async () => {
+      // Fallback caso social_agent_jobs ainda não tenha sido criada
+      return pool.query(
+        `UPDATE public.dark_clips_posts
+         SET status = 'scheduled',
+             error_message = 'Reiniciado automaticamente pelo scheduler após timeout'
+         WHERE status = 'publishing'
+           AND scheduled_at IS NOT NULL
+           AND scheduled_at < NOW() - INTERVAL '15 minutes'
+         RETURNING remodel_data`
+      );
+    });
     for (const rp of recoveredPosts) {
       const rData = typeof rp.remodel_data === 'string' ? JSON.parse(rp.remodel_data) : (rp.remodel_data || {});
       if (rData?.flow_project_id) {

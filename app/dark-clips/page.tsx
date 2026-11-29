@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState, useMemo } from "react";
 import { computeRenderTiming } from "@/lib/render-timing";
+import { SocialAgentPanel, ArchivePostButton } from "@/components/social-agent-panel";
 import {
   Sparkles,
   Download,
@@ -5465,6 +5466,9 @@ export default function DarkClipsPage() {
                           </div>
                         )}
 
+                        {/* Seletor rápido: Extensão Residencial vs Servidor VPS */}
+                        <SocialAgentPanel compact />
+
                         {/* Dispatch Actions */}
                         <div className="flex gap-3 pt-2">
                           <Button
@@ -5672,6 +5676,20 @@ export default function DarkClipsPage() {
                                   <Badge variant="secondary" className="text-[10px] uppercase font-bold text-purple-300 bg-purple-900/30 border border-purple-500/30">
                                     🕒 Agendado
                                   </Badge>
+                                )}
+
+                                {/* Arquivar / Privar post publicado */}
+                                {isPublished && (
+                                  <ArchivePostButton
+                                    postId={post.id}
+                                    defaultPlatform={
+                                      (Array.isArray(post.target_accounts) &&
+                                      ["instagram", "tiktok", "facebook", "youtube"].includes(String(post.target_accounts[0]).toLowerCase())
+                                        ? String(post.target_accounts[0]).toLowerCase()
+                                        : "instagram") as "instagram" | "tiktok" | "facebook" | "youtube"
+                                    }
+                                    label="Arquivar"
+                                  />
                                 )}
 
                                 {/* Assistir Prévia do Vídeo MP4 */}

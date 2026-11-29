@@ -93,7 +93,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Install python dependencies for pytubefix, requests, playwright, psycopg2-binary, python-dotenv, edge-tts
 # instagrapi + google-* are needed by scripts/social-uploader (Instagram and YouTube uploaders)
 RUN pip3 install --no-cache-dir --break-system-packages pytubefix requests playwright psycopg2-binary python-dotenv edge-tts opencv-python-headless numpy \
-    instagrapi google-api-python-client google-auth google-auth-oauthlib
+    "instagrapi>=3.2.22" google-api-python-client google-auth google-auth-oauthlib
 
 # Install chromium and system dependencies for Playwright headless automation
 RUN mkdir -p /ms-playwright \

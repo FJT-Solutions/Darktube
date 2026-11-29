@@ -5,6 +5,13 @@ import { logger } from '@/lib/logger';
 import { getPythonCommand, safeSpawn } from '@/lib/python-runtime';
 import { getUserApiKey } from '@/lib/database';
 import { restoreAccountCookiesToDisk, getSocialAccounts } from './social-accounts';
+import {
+  ALLOWED_SOCIAL_PLATFORMS,
+  enqueueSocialJob,
+  getUserSocialPublishMode,
+  type SocialPlatform,
+  type SocialPublishMode,
+} from './social-agent-queue';
 
 const activePostDispatches = new Set<string>();
 
@@ -46,6 +53,7 @@ export interface DispatchOptions {
   caption?: string;
   hashtags?: string[];
   title?: string;
+  publishMode?: SocialPublishMode;
 }
 
 export async function triggerSocialDispatcher(options: DispatchOptions): Promise<{ success: boolean; error?: string }> {
@@ -75,7 +83,7 @@ export async function triggerSocialDispatcher(options: DispatchOptions): Promise
   }
 
   // 2. Resolve target accounts
-  const targetAccounts = options.targetAccounts || post.target_accounts || [];
+  let targetAccounts = [...(options.targetAccounts || post.target_accounts || [])];
   if (!targetAccounts || targetAccounts.length === 0) {
     activePostDispatches.delete(post.id);
     logger.info(`[Social Dispatcher] Post ${post.id} não possui contas de destino selecionadas. Nenhum upload necessário.`, {
@@ -97,6 +105,70 @@ export async function triggerSocialDispatcher(options: DispatchOptions): Promise
     ? hashtagsArray.map((h: string) => (h.startsWith('#') ? h : `#${h}`)).join(' ')
     : '';
   const fullCaption = `${caption} ${hashtagsFormatted}`.trim();
+
+  // 3b. Roteamento para Extensão Residencial (IP do usuário, sem coligação com a VPS)
+  let resolvedUserId = post.user_id || '';
+  if (!resolvedUserId) {
+    try {
+      const uRes = await pool.query(`SELECT user_id FROM public.dark_clips_posts WHERE id = $1 LIMIT 1`, [post.id]);
+      if (uRes.rows[0]?.user_id) resolvedUserId = String(uRes.rows[0].user_id);
+    } catch (_) {}
+  }
+
+  const requestedMode = options.publishMode || remodelData?.publish_mode;
+  const effectivePublishMode: SocialPublishMode =
+    requestedMode === 'extension' || requestedMode === 'vps'
+      ? requestedMode
+      : (resolvedUserId ? await getUserSocialPublishMode(resolvedUserId) : 'vps');
+
+  if (effectivePublishMode === 'extension' && resolvedUserId) {
+    const extPlatforms = targetAccounts.filter((p) =>
+      ALLOWED_SOCIAL_PLATFORMS.includes(String(p).toLowerCase() as SocialPlatform),
+    );
+    const remainingVpsPlatforms = targetAccounts.filter(
+      (p) => !ALLOWED_SOCIAL_PLATFORMS.includes(String(p).toLowerCase() as SocialPlatform),
+    );
+
+    if (extPlatforms.length > 0) {
+      const accountMapForExt = options.accountMap || remodelData?.selected_accounts_by_platform || remodelData?.selectedAccountsByPlatform || {};
+      for (const platRaw of extPlatforms) {
+        const plat = String(platRaw).toLowerCase() as SocialPlatform;
+        const mapped = accountMapForExt[plat];
+        const accList = Array.isArray(mapped)
+          ? mapped.filter(Boolean)
+          : (typeof mapped === 'string' && mapped && mapped !== 'all' ? [mapped] : ['default']);
+
+        for (const accId of accList) {
+          await enqueueSocialJob(resolvedUserId, {
+            platform: plat,
+            action: 'publish',
+            executor: 'extension',
+            accountId: String(accId),
+            postId: post.id,
+            videoUrl,
+            caption: fullCaption,
+            title: post.title || options.title || 'Dark Clip',
+            description: fullCaption,
+          });
+        }
+      }
+
+      logger.info(`[Social Dispatcher] Post ${post.id} enfileirado na Extensão Residencial para: ${extPlatforms.join(', ')}`, {
+        context: 'Scheduler',
+      });
+
+      if (remainingVpsPlatforms.length === 0) {
+        await pool.query(
+          `UPDATE public.dark_clips_posts SET status = 'publishing', rendered_video_url = COALESCE($1, rendered_video_url), error_message = NULL WHERE id = $2`,
+          [videoUrl, post.id],
+        ).catch(() => {});
+        activePostDispatches.delete(post.id);
+        return { success: true };
+      }
+
+      targetAccounts = remainingVpsPlatforms;
+    }
+  }
 
   // 4. Resolve Facebook Page ID
   const facebookPageId = options.facebookPageId || remodelData?.facebook_page_id || remodelData?.facebookPageId;

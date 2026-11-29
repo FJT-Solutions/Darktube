@@ -654,3 +654,103 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 });
+
+
+// ── Agente Social Residencial (IG / TikTok / Facebook / YouTube) ──
+document.addEventListener('DOMContentLoaded', () => {
+  const en = document.getElementById('social-enabled');
+  const live = document.getElementById('social-live');
+  const ghost = document.getElementById('social-always-ghost');
+  const st = document.getElementById('social-status');
+  const btn = document.getElementById('social-check-btn');
+  const plEls = {
+    instagram: document.getElementById('social-pl-instagram'),
+    tiktok: document.getElementById('social-pl-tiktok'),
+    facebook: document.getElementById('social-pl-facebook'),
+    youtube: document.getElementById('social-pl-youtube'),
+  };
+  if (!en || !live || !st || !btn) return;
+
+  const LABEL = {
+    desligado: 'Desligado.',
+    ensaio: 'Ensaio (não clica no botão final).',
+    aguardando: 'Aguardando fila.',
+    executando: 'Executando job...',
+    concluido: 'Último job concluído.',
+    falhou: 'Último job falhou.',
+    erro: 'Erro.',
+  };
+
+  const render = (s) => {
+    if (!s) {
+      st.textContent = 'Desligado.';
+      return;
+    }
+    const hh = s.at ? ' · ' + new Date(s.at).toLocaleTimeString('pt-BR') : '';
+    st.textContent = (LABEL[s.state] || s.state) + (s.msg ? ' ' + s.msg : '') + hh;
+  };
+
+  const savePlatforms = () => {
+    const social_platforms = {
+      instagram: !plEls.instagram || plEls.instagram.checked,
+      tiktok: !plEls.tiktok || plEls.tiktok.checked,
+      facebook: !plEls.facebook || plEls.facebook.checked,
+      youtube: !plEls.youtube || plEls.youtube.checked,
+    };
+    chrome.storage.local.set({ social_platforms });
+  };
+
+  chrome.storage.local.get(
+    ['social_enabled', 'social_live', 'social_always_ghost', 'social_platforms', 'social_status'],
+    (r) => {
+      en.checked = !!r.social_enabled;
+      live.checked = !!r.social_live;
+      if (ghost) ghost.checked = r.social_always_ghost !== false;
+      const p = r.social_platforms && typeof r.social_platforms === 'object' ? r.social_platforms : {};
+      Object.keys(plEls).forEach((k) => {
+        if (plEls[k]) plEls[k].checked = p[k] !== false;
+      });
+      render(r.social_status);
+    },
+  );
+
+  en.addEventListener('change', () => {
+    chrome.storage.local.set({ social_enabled: en.checked }, () => {
+      chrome.runtime.sendMessage({ type: 'SOCIAL_TICK_NOW' });
+    });
+  });
+
+  live.addEventListener('change', () => {
+    if (
+      live.checked &&
+      !window.confirm('Isto vai publicar e alterar privacidade DE VERDADE nas contas logadas neste Chrome. Continuar?')
+    ) {
+      live.checked = false;
+      return;
+    }
+    chrome.storage.local.set({ social_live: live.checked });
+  });
+
+  if (ghost) {
+    ghost.addEventListener('change', () => {
+      chrome.storage.local.set({ social_always_ghost: ghost.checked });
+    });
+  }
+
+  Object.values(plEls).forEach((el) => {
+    if (el) el.addEventListener('change', savePlatforms);
+  });
+
+  btn.addEventListener('click', () => {
+    btn.disabled = true;
+    st.textContent = 'Verificando fila social...';
+    chrome.runtime.sendMessage({ type: 'SOCIAL_TICK_NOW' }, () => {
+      void chrome.runtime.lastError;
+      btn.disabled = false;
+    });
+  });
+
+  chrome.storage.onChanged.addListener((ch) => {
+    if (ch.social_status) render(ch.social_status.newValue);
+  });
+});

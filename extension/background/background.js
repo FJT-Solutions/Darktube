@@ -1,5 +1,6 @@
 // Dark Clips - Background Service Worker (Manifest V3)
 importScripts('flow-agent.js');
+importScripts('social-agent.js');
 
 chrome.runtime.onInstalled.addListener(() => {
   console.log('[DarkClips] Extensão instalada com sucesso.');

@@ -90,6 +90,23 @@
       <button type="button" class="btn btn-full" id="flow-own-window-btn" style="margin-top:6px" title="Move a aba do Flow para uma janela própria pequena na tela">Mover o Flow para uma janela própria</button>
     </div>
 
+    <!-- Agente Social Residencial -->
+    <div class="card" id="social-card">
+      <div class="card-head"><div class="card-icon-title"><span class="card-title">Agente Social Residencial</span></div></div>
+      <p class="card-desc">Publica e ajusta privacidade usando o seu IP residencial (zero coligação com o servidor).</p>
+      <label style="display:flex;gap:8px;align-items:center;margin:6px 0"><input type="checkbox" id="social-enabled"> Ativar agente social</label>
+      <label style="display:flex;gap:8px;align-items:center;margin:6px 0"><input type="checkbox" id="social-live"> Publicar/Alterar de verdade (desmarcado = Ensaio)</label>
+      <label style="display:flex;gap:8px;align-items:center;margin:6px 0;color:#38bdf8;font-weight:500"><input type="checkbox" id="social-always-ghost"> 👻 Rodar em Janela Fantasma (fora da tela)</label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;margin:8px 0">
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="social-pl-instagram" checked> Instagram</label>
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="social-pl-tiktok" checked> TikTok</label>
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="social-pl-facebook" checked> Facebook</label>
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="social-pl-youtube" checked> YouTube</label>
+      </div>
+      <p class="card-desc" id="social-status">Desligado</p>
+      <button type="button" class="btn btn-primary btn-full" id="social-check-btn">Verificar fila agora</button>
+    </div>
+
     <!-- Status Bar -->
     <div class="status-bar">
       <div class="status-pill">

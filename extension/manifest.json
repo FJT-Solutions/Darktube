@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Dark Clips Companion - Extrator Viral",
-  "version": "1.3.36",
+  "version": "1.3.37",
   "description": "Capture e envie vídeos virais do Instagram, TikTok, YouTube Shorts e X diretamente para o Dark Clips no DarkTube com 1 clique.",
   "permissions": [
     "activeTab",
@@ -96,6 +96,19 @@
       "js": [
         "content/flow-selectors.js",
         "content/flow.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.instagram.com/*",
+        "https://www.tiktok.com/*",
+        "https://www.facebook.com/*",
+        "https://business.facebook.com/*",
+        "https://studio.youtube.com/*"
+      ],
+      "js": [
+        "content/social-publisher.js"
       ],
       "run_at": "document_idle"
     }
