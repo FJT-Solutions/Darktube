@@ -1,30 +1,40 @@
 import { NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
+import { getPythonCommand } from '@/lib/python-runtime';
+
+export const dynamic = 'force-dynamic';
 
 export async function GET() {
   try {
-    const zipPath = path.join(process.cwd(), 'public', 'dark-clips-extension.zip');
-    const extensionDir = path.join(process.cwd(), 'extension');
+    const rootDir = process.cwd();
+    const zipPath = path.join(rootDir, 'public', 'dark-clips-extension.zip');
+    const extensionDir = path.join(rootDir, 'extension');
+    const packScript = path.join(rootDir, 'scripts', 'pack-extension.py');
 
-    // Dynamically re-compress to always deliver the newest version
-    try {
-      if (process.platform === 'win32') {
-        execSync(`powershell -Command "Compress-Archive -Path '${extensionDir}\\*' -DestinationPath '${zipPath}' -Force"`, {
-          timeout: 10000,
-        });
-      } else {
-        execSync(`cd "${extensionDir}" && zip -r "${zipPath}" . -q`, {
-          timeout: 10000,
-        });
+    // Reempacota dinamicamente quando a pasta extension/ estiver presente no servidor/host
+    if (fs.existsSync(extensionDir) && fs.existsSync(packScript)) {
+      try {
+        execFileSync(getPythonCommand(), [packScript], { cwd: rootDir, timeout: 10000 });
+      } catch (e) {
+        console.warn('[Extension Download] Recompression warning:', e);
       }
-    } catch (e) {
-      console.warn('[Extension Download] Recompression warning:', e);
     }
 
     if (!fs.existsSync(zipPath)) {
       return NextResponse.json({ success: false, error: 'Arquivo da extensão não encontrado.' }, { status: 404 });
+    }
+
+    let version = '1.3.38';
+    const manifestPath = path.join(extensionDir, 'manifest.json');
+    if (fs.existsSync(manifestPath)) {
+      try {
+        const m = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+        if (m?.version) version = String(m.version);
+      } catch {
+        // usa fallback
+      }
     }
 
     const fileBuffer = fs.readFileSync(zipPath);
@@ -33,12 +43,16 @@ export async function GET() {
       status: 200,
       headers: {
         'Content-Type': 'application/zip',
-        'Content-Disposition': 'attachment; filename="dark-clips-extension.zip"',
+        'Content-Disposition': `attachment; filename="dark-clips-extension-v${version}.zip"`,
         'Content-Length': fileBuffer.length.toString(),
+        'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+        Pragma: 'no-cache',
+        Expires: '0',
       },
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Error serving extension zip:', err);
-    return NextResponse.json({ success: false, error: err.message }, { status: 500 });
+    const msg = err instanceof Error ? err.message : 'Erro ao gerar download da extensão.';
+    return NextResponse.json({ success: false, error: msg }, { status: 500 });
   }
 }

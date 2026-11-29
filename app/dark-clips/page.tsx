@@ -1712,7 +1712,7 @@ export default function DarkClipsPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 w-full md:w-auto">
-            <a href="/api/extension/download" download="dark-clips-extension.zip" className="flex-1 sm:flex-initial">
+            <a href="/api/extension/download?v=1.3.38" download="dark-clips-extension-v1.3.38.zip" className="flex-1 sm:flex-initial">
               <Button
                 variant="outline"
                 size="sm"
@@ -4687,7 +4687,7 @@ export default function DarkClipsPage() {
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="p-4 pt-2 space-y-3">
-                    <a href="/api/extension/download" download="dark-clips-extension.zip" className="block w-full">
+                    <a href="/api/extension/download?v=1.3.38" download="dark-clips-extension-v1.3.38.zip" className="block w-full">
                       <Button className="w-full text-xs font-bold gap-1.5 h-9 bg-red-600 hover:bg-red-700 text-white shadow-md shadow-red-600/20">
                         <Download className="h-3.5 w-3.5" /> Baixar Extensão (.ZIP)
                       </Button>
