@@ -1,30 +1,52 @@
 """
-local_social_agent.py - Agente Local Residencial do DarkTube (somente biblioteca padrao Python).
+local_social_agent.py - Agente Local Residencial Multi-Contas & Multi-Redes do DarkTube (Modelo gflow).
 
 Finalidade:
   Consome jobs da fila `/api/social/agent/next?executor=local_agent` diretamente do PC do usuario
-  (IP residencial real, custo zero de proxy) para acoes exclusivas de API mobile — principalmente
-  arquivar e desarquivar Reels no Instagram via `instagram_archive.py` (sessao Android dedicada,
-  sem jamais tocar nos cookies do Chrome).
+  (IP residencial real ou proxy dedicado por conta), operando um PERFIL DE NAVEGADOR PERSISTENTE
+  (`user-data-dir` proprio, navegador real nao-headless) para cada `account_id`:
+    - Publicacao (`publish`) em Instagram, TikTok, Facebook e YouTube Shorts.
+    - Privacidade/arquivamento (`archive`, `set_privacy`) em TikTok, Facebook e YouTube Studio.
+    - Arquivamento/desarquivamento (`archive`, `unarchive`) de Reels no Instagram via `instagram_archive.py`
+      (sessao Android dedicada, sem tocar nos cookies Web do navegador).
 
-Uso:
-  set DARKTUBE_TOKEN=<jwt_da_extensao>
-  python scripts/social-uploader/local_social_agent.py --accounts conta.demo01 --interval 15
-  python scripts/social-uploader/local_social_agent.py --accounts conta.demo01 --once --dry-run
+Seguranca & Isolamento (Regras de Ouro):
+  1. Cada conta = um perfil local com nome (`account_id`), `label`, `user_data_dir` proprio e `proxy` opcional.
+  2. O proxy fica SOMENTE no arquivo local `sessions/local_agent_profiles.json` (fora do git),
+     NUNCA vai para o banco de dados e NUNCA e impresso no terminal/logs.
+  3. O agente SO pega jobs das contas para as quais possui perfil local configurado.
+  4. Modo ENSAIO (`dry_run=True`) ativo por padrao com trava de publicacao (nunca clica no botao final
+     de publicar/salvar a menos que `--live` seja passado explicitamente).
+
+Comandos de gerenciamento de perfis (modelo gflow):
+  python scripts/social-uploader/local_social_agent.py --sync-accounts
+  python scripts/social-uploader/local_social_agent.py --sync-accounts --only-residential
+  python scripts/social-uploader/local_social_agent.py --login-all --sync
+  python scripts/social-uploader/local_social_agent.py --list-profiles
+  python scripts/social-uploader/local_social_agent.py --add-profile tiktok_conta1 --label "TikTok Cortes #1" --platforms tiktok
+  python scripts/social-uploader/local_social_agent.py --set-proxy tiktok_conta1 --proxy-env PROXY_TIKTOK_1
+  python scripts/social-uploader/local_social_agent.py --login tiktok_conta1 --platform tiktok
+  python scripts/social-uploader/local_social_agent.py --login-all
+  python scripts/social-uploader/local_social_agent.py --login-all --accounts tiktok_conta1,tiktok_conta2 --platform tiktok
+  python scripts/social-uploader/local_social_agent.py --accounts tiktok_conta1,tiktok_conta2 --once
 """
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -33,13 +55,1420 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-AGENT_VERSION = "1.3.37"
+AGENT_VERSION = "1.4.0"
 SCRIPT_DIR = Path(__file__).resolve().parent
+SESSIONS_DIR = SCRIPT_DIR / "sessions"
+PROFILES_BASE_DIR = SESSIONS_DIR / "profiles"
+TEMP_MEDIA_DIR = SESSIONS_DIR / "temp"
+DEFAULT_CONFIG_PATH = SESSIONS_DIR / "local_agent_profiles.json"
+TOKEN_FILE_PATH = SESSIONS_DIR / "local_agent_token.json"
 ARCHIVE_SCRIPT = SCRIPT_DIR / "instagram_archive.py"
+
+ALL_PLATFORMS = ["instagram", "tiktok", "facebook", "youtube"]
+
+PLATFORM_URLS: Dict[str, Dict[str, str]] = {
+    "instagram": {
+        "login": "https://www.instagram.com/accounts/login/",
+        "publish": "https://www.instagram.com/",
+    },
+    "tiktok": {
+        "login": "https://www.tiktok.com/login",
+        "publish": "https://www.tiktok.com/tiktokstudio/upload?from=webapp",
+        "content": "https://www.tiktok.com/tiktokstudio/content",
+    },
+    "facebook": {
+        "login": "https://www.facebook.com/login/",
+        "publish": "https://business.facebook.com/latest/reels_composer",
+        "content": "https://business.facebook.com/latest/posts/published_posts",
+    },
+    "youtube": {
+        "login": "https://studio.youtube.com/",
+        "publish": "https://studio.youtube.com/",
+        "content": "https://studio.youtube.com/",
+    },
+}
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 class AuthExpiredError(RuntimeError):
     pass
+
+
+def sanitize_account_id(raw: Optional[str]) -> str:
+    clean = re.sub(r"[^a-zA-Z0-9_.-]+", "_", (raw or "default").strip().lstrip("@"))
+    return clean or "default"
+
+
+def normalize_platforms(raw: Any) -> List[str]:
+    if isinstance(raw, str):
+        items = [p.strip().lower() for p in raw.split(",") if p.strip()]
+    elif isinstance(raw, list):
+        items = [str(p).strip().lower() for p in raw if str(p).strip()]
+    else:
+        items = list(ALL_PLATFORMS)
+    valid = [p for p in items if p in ALL_PLATFORMS]
+    return valid if valid else list(ALL_PLATFORMS)
+
+
+def normalize_proxy_url(raw: Optional[str]) -> Optional[str]:
+    """Normaliza formato de proxy em memoria sem jamais imprimir o valor."""
+    if not raw:
+        return None
+    p = raw.strip()
+    if not p:
+        return None
+    if "://" in p:
+        return p
+    parts = p.split(":")
+    if len(parts) == 4 and "@" not in p:
+        host, port, user, pwd = parts
+        return f"http://{user}:{pwd}@{host}:{port}"
+    return f"http://{p}"
+
+
+def parse_playwright_proxy(raw_proxy: Optional[str]) -> Optional[Dict[str, str]]:
+    """Converte URL de proxy para o dicionario do Playwright sem logar credenciais."""
+    norm = normalize_proxy_url(raw_proxy)
+    if not norm:
+        return None
+    parsed = urllib.parse.urlsplit(norm)
+    if not parsed.hostname:
+        return None
+    scheme = parsed.scheme or "http"
+    port_part = f":{parsed.port}" if parsed.port else ""
+    pw_proxy: Dict[str, str] = {"server": f"{scheme}://{parsed.hostname}{port_part}"}
+    if parsed.username:
+        pw_proxy["username"] = urllib.parse.unquote(parsed.username)
+    if parsed.password:
+        pw_proxy["password"] = urllib.parse.unquote(parsed.password)
+    return pw_proxy
+
+
+def resolve_chrome_executable() -> Optional[str]:
+    candidates = [
+        os.getenv("CHROME_EXECUTABLE_PATH", ""),
+        "C:/Program Files/Google/Chrome/Application/chrome.exe",
+        "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return str(Path(cand))
+    return None
+
+
+def load_local_config(config_path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
+    if not config_path.exists():
+        return {"profiles": {}}
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"profiles": {}}
+        if not isinstance(data.get("profiles"), dict):
+            data["profiles"] = {}
+        return data
+    except Exception:
+        return {"profiles": {}}
+
+
+def save_local_config(data: Dict[str, Any], config_path: Path = DEFAULT_CONFIG_PATH) -> None:
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def ensure_profile_entry(
+    account_id: str,
+    label: Optional[str] = None,
+    platforms: Optional[List[str]] = None,
+    proxy: Optional[str] = None,
+    clear_proxy: bool = False,
+    facebook_page_id: Optional[str] = None,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    persist: bool = True,
+) -> Dict[str, Any]:
+    acc = sanitize_account_id(account_id)
+    cfg = load_local_config(config_path)
+    profiles = cfg.setdefault("profiles", {})
+    existing = profiles.get(acc) or {}
+
+    prof_dir = Path(existing.get("user_data_dir") or (PROFILES_BASE_DIR / acc))
+    prof_dir.mkdir(parents=True, exist_ok=True)
+
+    next_proxy = existing.get("proxy")
+    if clear_proxy:
+        next_proxy = None
+    elif proxy is not None and proxy.strip():
+        next_proxy = normalize_proxy_url(proxy.strip())
+
+    entry: Dict[str, Any] = {
+        "account_id": acc,
+        "label": (label.strip() if label and label.strip() else existing.get("label") or acc),
+        "platforms": normalize_platforms(platforms if platforms is not None else existing.get("platforms")),
+        "user_data_dir": str(prof_dir.resolve()),
+        "proxy": next_proxy,
+        "facebook_page_id": (
+            facebook_page_id.strip()
+            if facebook_page_id is not None
+            else (existing.get("facebook_page_id") or "")
+        ),
+        "auth_status": existing.get("auth_status") if isinstance(existing.get("auth_status"), dict) else {},
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    profiles[acc] = entry
+    if persist:
+        save_local_config(cfg, config_path)
+    return entry
+
+
+def update_profile_auth_status(
+    account_id: str,
+    platform: str,
+    logged_in: bool,
+    needs_login: bool,
+    reason: Optional[str] = None,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    in_memory_profile: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Atualiza o estado de autenticacao (apenas booleanos e timestamp, ZERO cookies/senhas/proxies)
+    no arquivo local de perfis e opcionalmente no dicionario em memoria.
+    """
+    acc = sanitize_account_id(account_id)
+    plat = (platform or "tiktok").strip().lower()
+    status_entry: Dict[str, Any] = {
+        "logged_in": bool(logged_in),
+        "needs_login": bool(needs_login),
+        "reason": str(reason) if reason else None,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    cfg = load_local_config(config_path)
+    profiles = cfg.setdefault("profiles", {})
+    if acc in profiles and isinstance(profiles[acc], dict):
+        auth_map = profiles[acc].get("auth_status")
+        if not isinstance(auth_map, dict):
+            auth_map = {}
+        auth_map[plat] = status_entry
+        profiles[acc]["auth_status"] = auth_map
+        profiles[acc]["updated_at"] = status_entry["updated_at"]
+        save_local_config(cfg, config_path)
+
+    if isinstance(in_memory_profile, dict):
+        mem_auth = in_memory_profile.get("auth_status")
+        if not isinstance(mem_auth, dict):
+            mem_auth = {}
+        mem_auth[plat] = status_entry
+        in_memory_profile["auth_status"] = mem_auth
+
+    return status_entry
+
+
+def get_configured_profiles(
+    requested_accounts: Optional[List[str]] = None,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    auto_create_missing: bool = True,
+) -> Dict[str, Dict[str, Any]]:
+    cfg = load_local_config(config_path)
+    stored = cfg.get("profiles") or {}
+    result: Dict[str, Dict[str, Any]] = {}
+
+    if requested_accounts:
+        for raw_acc in requested_accounts:
+            acc = sanitize_account_id(raw_acc)
+            if acc in stored:
+                entry = dict(stored[acc])
+                Path(entry.get("user_data_dir") or (PROFILES_BASE_DIR / acc)).mkdir(parents=True, exist_ok=True)
+                result[acc] = entry
+            elif auto_create_missing:
+                result[acc] = ensure_profile_entry(acc, config_path=config_path, persist=True)
+        return result
+
+    for acc_key, entry in stored.items():
+        acc = sanitize_account_id(acc_key)
+        e = dict(entry)
+        e["account_id"] = acc
+        e["platforms"] = normalize_platforms(e.get("platforms"))
+        p_dir = Path(e.get("user_data_dir") or (PROFILES_BASE_DIR / acc))
+        p_dir.mkdir(parents=True, exist_ok=True)
+        e["user_data_dir"] = str(p_dir.resolve())
+        result[acc] = e
+
+    return result
+
+
+def list_profiles_cli(config_path: Path = DEFAULT_CONFIG_PATH) -> int:
+    profiles = get_configured_profiles(None, config_path=config_path)
+    safe_list = []
+    for acc_id, prof in profiles.items():
+        p_dir = Path(prof.get("user_data_dir") or (PROFILES_BASE_DIR / acc_id))
+        platforms = normalize_platforms(prof.get("platforms"))
+        needs_login_platforms = [pl for pl in platforms if not check_profile_logged_in_fast(prof, pl)]
+        safe_list.append({
+            "account_id": acc_id,
+            "label": prof.get("label") or acc_id,
+            "platforms": platforms,
+            "user_data_dir": str(p_dir),
+            "profile_dir_exists": p_dir.exists(),
+            "has_proxy": bool(prof.get("proxy")),
+            "proxy_status": "[redacted: configurado]" if prof.get("proxy") else "direto (IP residencial)",
+            "facebook_page_id": prof.get("facebook_page_id") or None,
+            "needs_login": bool(needs_login_platforms),
+            "needs_login_platforms": needs_login_platforms,
+        })
+    print(json.dumps({
+        "ok": True,
+        "count": len(safe_list),
+        "config_file": str(config_path),
+        "profiles": safe_list,
+    }, indent=2, ensure_ascii=False))
+    return 0
+
+
+def is_logged_in_by_cookies(platform: str, cookies: List[Dict[str, Any]], current_url: str) -> bool:
+    """
+    Detecta se a sessao esta autenticada verificando APENAS os nomes dos cookies
+    (sem jamais ler, armazenar ou imprimir o valor do cookie).
+    """
+    cookie_names = {
+        str(c.get("name") or "")
+        for c in (cookies or [])
+        if isinstance(c, dict) and c.get("name")
+    }
+    url_lower = (current_url or "").lower()
+
+    if platform == "tiktok":
+        return bool({"sessionid", "sessionid_ss", "sid_tt"} & cookie_names)
+    if platform == "instagram":
+        return "sessionid" in cookie_names and "ds_user_id" in cookie_names
+    if platform == "facebook":
+        return "c_user" in cookie_names and "xs" in cookie_names
+    if platform == "youtube":
+        if "accounts.google.com" in url_lower or "servicelogin" in url_lower:
+            return False
+        return bool({"SAPISID", "LOGIN_INFO", "__Secure-3PAPISID", "SID"} & cookie_names)
+    return False
+
+
+def is_logged_in_by_dom(page: Any, platform: str, current_url: str) -> bool:
+    """
+    Detecta se a pagina aberta no navegador esta autenticada inspecionando elementos
+    da interface logada, sem ler valores de cookies ou credenciais.
+    """
+    url_lower = (current_url or "").lower()
+    try:
+        if platform == "instagram":
+            if "/accounts/login" in url_lower:
+                return False
+            loc = page.locator(
+                'svg[aria-label="Nova publicação"], svg[aria-label="New post"], '
+                'a[href*="/direct/"], svg[aria-label="Página inicial"], svg[aria-label="Home"]'
+            )
+            return loc.count() > 0
+        if platform == "tiktok":
+            if "/login" in url_lower:
+                return False
+            loc = page.locator(
+                '[data-e2e="profile-icon"], a[href*="/tiktokstudio/upload"], '
+                'div[contenteditable="true"], input[type="file"]'
+            )
+            return loc.count() > 0
+        if platform == "facebook":
+            if "/login" in url_lower or "checkpoint" in url_lower:
+                return False
+            loc = page.locator(
+                '[aria-label*="Seu perfil" i], [aria-label*="Your profile" i], '
+                '[aria-label*="Conta" i], [aria-label*="Account" i]'
+            )
+            return loc.count() > 0
+        if platform == "youtube":
+            if "accounts.google.com" in url_lower or "servicelogin" in url_lower:
+                return False
+            if "studio.youtube.com" not in url_lower:
+                return False
+            loc = page.locator("#create-icon, ytcp-button#create-icon, #avatar-btn, ytcp-navigation-drawer")
+            return loc.count() > 0
+    except Exception:
+        return False
+    return False
+
+
+def is_logged_in_session(page: Any, context: Any, platform: str) -> bool:
+    """Combina deteccao por nome de cookie de sessao ou elemento DOM da pagina logada."""
+    current_url = ""
+    try:
+        current_url = page.url or ""
+    except Exception:
+        pass
+    try:
+        cookies = context.cookies()
+        if is_logged_in_by_cookies(platform, cookies, current_url):
+            return True
+    except Exception:
+        pass
+    return is_logged_in_by_dom(page, platform, current_url)
+
+
+def has_session_cookie_names_in_sqlite(user_data_dir: Path, platform: str) -> bool:
+    """
+    Checagem rapida em disco no banco SQLite de Cookies do perfil Chromium:
+    consulta SOMENTE a coluna 'name' (nunca le 'value' nem 'encrypted_value').
+    """
+    candidates = [
+        user_data_dir / "Default" / "Network" / "Cookies",
+        user_data_dir / "Default" / "Cookies",
+    ]
+    cookie_db = next((p for p in candidates if p.is_file()), None)
+    if not cookie_db:
+        return False
+
+    domain_filters: Dict[str, Tuple[str, ...]] = {
+        "tiktok": ("%tiktok.com%",),
+        "instagram": ("%instagram.com%",),
+        "facebook": ("%facebook.com%",),
+        "youtube": ("%youtube.com%", "%google.com%"),
+    }
+    hosts = domain_filters.get(platform)
+    if not hosts:
+        return False
+
+    try:
+        db_uri = f"{cookie_db.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True, timeout=1.5)
+        try:
+            cur = conn.cursor()
+            where_clauses = " OR ".join(["host_key LIKE ?" for _ in hosts])
+            cur.execute(f"SELECT DISTINCT name FROM cookies WHERE ({where_clauses})", hosts)
+            names = {str(row[0]) for row in cur.fetchall() if row and row[0]}
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+    if platform == "tiktok":
+        return bool({"sessionid", "sessionid_ss", "sid_tt"} & names)
+    if platform == "instagram":
+        return "sessionid" in names and "ds_user_id" in names
+    if platform == "facebook":
+        return "c_user" in names and "xs" in names
+    if platform == "youtube":
+        return bool({"SAPISID", "LOGIN_INFO", "__Secure-3PAPISID", "SID"} & names)
+    return False
+
+
+def check_profile_logged_in_fast(profile: Dict[str, Any], platform: str) -> bool:
+    """
+    Checagem rapida (sem abrir navegador) para saber se o perfil ja esta logado na rede:
+    1. Se auth_status[platform].needs_login == True (sessao caida detectada), retorna False.
+    2. Se o SQLite do perfil contiver os nomes dos cookies de sessao da rede, retorna True.
+    3. Se auth_status[platform].logged_in == True, retorna True.
+    """
+    plat = (platform or "").strip().lower()
+    auth_map = profile.get("auth_status") if isinstance(profile.get("auth_status"), dict) else {}
+    plat_auth = auth_map.get(plat) if isinstance(auth_map.get(plat), dict) else {}
+
+    if plat_auth.get("needs_login") is True:
+        return False
+
+    acc_id = sanitize_account_id(str(profile.get("account_id") or "default"))
+    user_data_dir = Path(profile.get("user_data_dir") or (PROFILES_BASE_DIR / acc_id))
+    if has_session_cookie_names_in_sqlite(user_data_dir, plat):
+        return True
+
+    if plat_auth.get("logged_in") is True:
+        return True
+
+    return False
+
+
+def _consume_pending_console_keys() -> None:
+    """Limpa teclas residuais no buffer do terminal antes de aguardar Enter."""
+    if os.name == "nt":
+        try:
+            import msvcrt
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+        except Exception:
+            pass
+
+
+def _check_console_enter_pressed() -> bool:
+    """Verifica sem bloquear se o usuario pressionou Enter no terminal para pular a conta."""
+    if os.name == "nt":
+        try:
+            import msvcrt
+            pressed = False
+            while msvcrt.kbhit():
+                ch = msvcrt.getwch()
+                if ch in ("\r", "\n"):
+                    pressed = True
+            return pressed
+        except Exception:
+            return False
+    else:
+        try:
+            import select
+            if not sys.stdin or not sys.stdin.isatty():
+                return False
+            rlist, _, _ = select.select([sys.stdin], [], [], 0)
+            if rlist:
+                _ = sys.stdin.readline()
+                return True
+        except Exception:
+            return False
+    return False
+
+
+def _login_single_profile_target(
+    account_id: str,
+    platform: str,
+    timeout_sec: int = 600,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    force: bool = False,
+    skip_immediately: bool = False,
+    dry_run: bool = False,
+    step_index: int = 1,
+    total_steps: int = 1,
+) -> Dict[str, Any]:
+    """
+    Executa a verificacao rapida e, se necessario, abre o navegador real no perfil persistente
+    da conta para login manual do operador (CAPTCHA/2FA/SMS resolvidos pelo usuario).
+    Assim que detecta sessao logada, fecha o navegador e retorna para seguir a proxima conta.
+    """
+    plat = (platform or "tiktok").strip().lower()
+    if plat not in ALL_PLATFORMS:
+        plat = "tiktok"
+
+    profile = ensure_profile_entry(account_id, config_path=config_path, persist=True)
+    acc = profile["account_id"]
+    label = str(profile.get("label") or acc)
+    user_data_dir = Path(profile["user_data_dir"])
+    user_data_dir.mkdir(parents=True, exist_ok=True)
+    pw_proxy = parse_playwright_proxy(profile.get("proxy"))
+    has_proxy = bool(pw_proxy)
+    target_url = PLATFORM_URLS.get(plat, {}).get("login") or "https://www.tiktok.com/login"
+
+    # 1. Checagem rapida para pular contas que ja estao logadas (exceto quando --force)
+    already_logged = check_profile_logged_in_fast(profile, plat)
+    if already_logged and not force:
+        print(
+            f"[local-agent] [{step_index}/{total_steps}] Conta @{acc} ({label}) JÁ ESTÁ LOGADA "
+            f"em {plat.upper()} (checagem rápida OK) — pulando abertura do navegador."
+        )
+        return {
+            "account_id": acc,
+            "label": label,
+            "platform": plat,
+            "status": "already_logged_in",
+            "reason": "checagem_rapida_ja_logada",
+            "has_proxy": has_proxy,
+            "dry_run": dry_run,
+        }
+
+    # 2. Opcao --skip via linha de comando
+    if skip_immediately:
+        print(
+            f"[local-agent] [{step_index}/{total_steps}] Conta @{acc} ({label}) em {plat.upper()} "
+            f"PULADA por solicitação (--skip)."
+        )
+        return {
+            "account_id": acc,
+            "label": label,
+            "platform": plat,
+            "status": "skipped",
+            "reason": "pulada_via_skip",
+            "has_proxy": has_proxy,
+            "dry_run": dry_run,
+        }
+
+    # 3. Modo Ensaio (--dry-run): valida o fluxo sequencial sem abrir navegador nem rede real
+    if dry_run:
+        motivo = "reabertura forçada (--force)" if (already_logged and force) else "precisa de login"
+        print(
+            f"[local-agent] [{step_index}/{total_steps}] [ENSAIO / --dry-run] Conta @{acc} ({label}) "
+            f"em {plat.upper()} ({motivo}): abriria navegador real no perfil '{user_data_dir}' "
+            f"em {target_url} | rota={'proxy local [redacted]' if has_proxy else 'IP residencial direto'} "
+            f"| timeout={timeout_sec}s (sem abrir rede real)."
+        )
+        return {
+            "account_id": acc,
+            "label": label,
+            "platform": plat,
+            "status": "pending_dry_run",
+            "reason": "ensaio_sem_abrir_rede_real",
+            "target_url": target_url,
+            "has_proxy": has_proxy,
+            "dry_run": True,
+        }
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("[local-agent] ERRO: Playwright não instalado. Execute: pip install playwright", file=sys.stderr)
+        return {
+            "account_id": acc,
+            "label": label,
+            "platform": plat,
+            "status": "error",
+            "reason": "playwright_nao_instalado",
+            "has_proxy": has_proxy,
+            "dry_run": False,
+        }
+
+    print("=" * 72)
+    print(f"[local-agent] LOGIN SEQUENCIAL ({step_index}/{total_steps}) — PERFIL PERSISTENTE")
+    print(f"  Conta (account_id) : @{acc} ({label})")
+    print(f"  Plataforma         : {plat.upper()} -> {target_url}")
+    print(f"  Diretório do perfil: {user_data_dir}")
+    print(f"  Rota de rede       : {'Proxy dedicado [redacted]' if has_proxy else 'IP residencial direto (sem proxy)'}")
+    print(f"  Timeout da conta   : {timeout_sec}s ({max(1, round(timeout_sec / 60))} min)")
+    print("  Instruções         : Faça o login na janela do Chrome (resolva CAPTCHA/2FA/SMS se solicitado).")
+    print("                       Assim que a sessão logada for detectada, o navegador fechará sozinho.")
+    print("                       Para PULAR esta conta agora, pressione [ENTER] neste terminal.")
+    print("=" * 72)
+
+    _consume_pending_console_keys()
+    executable_path = resolve_chrome_executable()
+    status = "pending"
+    reason = "nao_concluido"
+
+    with sync_playwright() as p:
+        launch_kwargs: Dict[str, Any] = {
+            "user_data_dir": str(user_data_dir),
+            "headless": False,
+            "no_viewport": True,
+            "user_agent": DEFAULT_USER_AGENT,
+            "args": [
+                "--start-maximized",
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--no-first-run",
+            ],
+        }
+        if executable_path:
+            launch_kwargs["executable_path"] = executable_path
+        if pw_proxy:
+            launch_kwargs["proxy"] = pw_proxy
+
+        context = p.chromium.launch_persistent_context(**launch_kwargs)
+        page = context.pages[0] if context.pages else context.new_page()
+        page.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
+
+        try:
+            page.goto(target_url, timeout=45000)
+            page.wait_for_load_state("domcontentloaded")
+        except Exception as nav_err:
+            print(f"[local-agent] Aviso ao carregar URL inicial ({plat.upper()}): {type(nav_err).__name__}")
+
+        start_ts = time.time()
+        first_check = True
+        effective_timeout = max(10, int(timeout_sec))
+
+        while time.time() - start_ts < effective_timeout:
+            if _check_console_enter_pressed():
+                status = "skipped"
+                reason = "pulada_pelo_usuario_enter"
+                print(f"[local-agent] Conta @{acc} ({plat.upper()}) PULADA pelo usuário (tecla Enter).")
+                break
+
+            try:
+                if not context.pages or all(pg.is_closed() for pg in context.pages):
+                    status = "skipped"
+                    reason = "janela_fechada_pelo_usuario"
+                    print(f"[local-agent] Janela fechada manualmente. Conta @{acc} ({plat.upper()}) marcada como pulada.")
+                    break
+
+                active_page = next((pg for pg in context.pages if not pg.is_closed()), page)
+                if is_logged_in_session(active_page, context, plat):
+                    try:
+                        active_page.wait_for_timeout(1500)
+                    except Exception:
+                        time.sleep(1.5)
+                    update_profile_auth_status(
+                        account_id=acc,
+                        platform=plat,
+                        logged_in=True,
+                        needs_login=False,
+                        reason=None,
+                        config_path=config_path,
+                        in_memory_profile=profile,
+                    )
+                    if first_check and not force:
+                        status = "already_logged_in"
+                        reason = "sessao_ativa_confirmada"
+                        print(
+                            f"[local-agent] Conta @{acc} ({label}) já estava autenticada em {plat.upper()}! "
+                            f"Fechando navegador e avançando..."
+                        )
+                    else:
+                        status = "logged_in_now"
+                        reason = "login_concluido"
+                        print(
+                            f"[local-agent] Login concluído com sucesso em {plat.upper()} para @{acc} ({label})! "
+                            f"Fechando navegador e seguindo para a próxima conta..."
+                        )
+                    break
+            except Exception:
+                status = "skipped"
+                reason = "navegador_encerrado"
+                break
+
+            first_check = False
+            time.sleep(1.0)
+        else:
+            status = "timeout"
+            reason = f"timeout_{effective_timeout}s"
+            update_profile_auth_status(
+                account_id=acc,
+                platform=plat,
+                logged_in=False,
+                needs_login=True,
+                reason=reason,
+                config_path=config_path,
+                in_memory_profile=profile,
+            )
+            print(
+                f"[local-agent] Tempo esgotado ({effective_timeout}s) aguardando login de @{acc} em {plat.upper()}. "
+                f"Fechando navegador e passando para a próxima conta..."
+            )
+
+        try:
+            context.close()
+        except Exception:
+            pass
+
+    if status in ("skipped", "timeout"):
+        update_profile_auth_status(
+            account_id=acc,
+            platform=plat,
+            logged_in=False,
+            needs_login=True,
+            reason=reason,
+            config_path=config_path,
+            in_memory_profile=profile,
+        )
+
+    return {
+        "account_id": acc,
+        "label": label,
+        "platform": plat,
+        "status": status,
+        "reason": reason,
+        "has_proxy": has_proxy,
+        "dry_run": False,
+    }
+
+
+def open_profile_for_login(
+    account_id: str,
+    platform: str = "",
+    timeout_sec: int = 600,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    force: bool = True,
+    dry_run: bool = False,
+) -> int:
+    profile = ensure_profile_entry(account_id, config_path=config_path, persist=True)
+    prof_platforms = normalize_platforms(profile.get("platforms"))
+    plat = (platform or "").strip().lower()
+    if plat not in ALL_PLATFORMS:
+        plat = prof_platforms[0] if prof_platforms else "tiktok"
+
+    outcome = _login_single_profile_target(
+        account_id=profile["account_id"],
+        platform=plat,
+        timeout_sec=timeout_sec,
+        config_path=config_path,
+        force=force,
+        skip_immediately=False,
+        dry_run=dry_run,
+        step_index=1,
+        total_steps=1,
+    )
+    login_detected = outcome.get("status") in ("logged_in_now", "already_logged_in")
+    print(json.dumps({
+        "ok": outcome.get("status") != "error",
+        "action": "open_profile_login",
+        "account_id": profile["account_id"],
+        "label": profile.get("label"),
+        "platform": plat,
+        "status": outcome.get("status"),
+        "login_detected": login_detected,
+        "user_data_dir": str(profile.get("user_data_dir")),
+        "has_proxy": bool(profile.get("proxy")),
+        "dry_run": dry_run,
+    }, ensure_ascii=False))
+    return 0 if outcome.get("status") != "error" else 1
+
+
+def _parse_skip_targets(raw_skip: Optional[str]) -> Tuple[bool, Set[str]]:
+    if not raw_skip:
+        return False, set()
+    val = raw_skip.strip()
+    if val in ("__ALL__", "*", "all", "todos", "todas"):
+        return True, set()
+    items = {
+        part.strip().lower().lstrip("@")
+        for part in val.split(",")
+        if part.strip()
+    }
+    return False, items
+
+
+def is_remote_account_residential(item: Dict[str, Any]) -> bool:
+    """Verifica se a conta retornada pelo DarkTube esta com modo de publicacao Residencial."""
+    if not isinstance(item, dict):
+        return False
+    if item.get("is_residential") is True:
+        return True
+    raw_mode = str(
+        item.get("publish_mode")
+        or item.get("publishMode")
+        or item.get("raw_publish_mode")
+        or ""
+    ).strip().lower()
+    return raw_mode in ("residential", "residencial", "extension", "local_agent")
+
+
+def fetch_remote_accounts(
+    base_url: str,
+    token: str,
+    mock_accounts_json: str = "",
+) -> List[Dict[str, Any]]:
+    """
+    Busca as contas conectadas do usuario em GET /api/social/agent/accounts usando o mesmo
+    token e base_url do heartbeat/next (ou carrega resposta simulada em modo --dry-run/teste sem rede real).
+    Nunca recebe nem imprime cookies, tokens ou proxies.
+    """
+    mock_src = (mock_accounts_json or "").strip()
+    if mock_src:
+        candidate_file = Path(mock_src)
+        if candidate_file.is_file():
+            raw_text = candidate_file.read_text(encoding="utf-8")
+        else:
+            raw_text = mock_src
+        parsed = json.loads(raw_text)
+        if isinstance(parsed, dict) and isinstance(parsed.get("accounts"), list):
+            return [a for a in parsed["accounts"] if isinstance(a, dict)]
+        if isinstance(parsed, list):
+            return [a for a in parsed if isinstance(a, dict)]
+        return []
+
+    if not token:
+        raise RuntimeError(
+            "Variável de ambiente do token do DarkTube não definida. "
+            "Configure DARKTUBE_TOKEN (ou informe --token-env) para sincronizar contas."
+        )
+
+    resp = api_request(base_url, token, "/api/social/agent/accounts", method="GET")
+    accounts = resp.get("accounts")
+    if isinstance(accounts, list):
+        return [a for a in accounts if isinstance(a, dict)]
+    return []
+
+
+def find_missing_remote_accounts(
+    remote_accounts: List[Dict[str, Any]],
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    only_residential: bool = False,
+    requested_accounts: Optional[List[str]] = None,
+    platform_filter: str = "",
+) -> List[str]:
+    """
+    Retorna lista descritiva das contas remotas elegiveis que ainda nao possuem perfil local
+    em local_agent_profiles.json.
+    """
+    cfg = load_local_config(config_path)
+    existing_profiles = cfg.get("profiles") or {}
+    existing_ids = {sanitize_account_id(k) for k in existing_profiles.keys()}
+    plat_filter = (platform_filter or "").strip().lower()
+
+    missing: List[str] = []
+    seen_ids: Set[str] = set()
+    for item in remote_accounts:
+        if not isinstance(item, dict):
+            continue
+        acc_id = sanitize_account_id(str(item.get("account_id") or item.get("id") or "default"))
+        plat = str(item.get("platform") or "").strip().lower()
+        label = str(item.get("label") or item.get("name") or acc_id).strip() or acc_id
+        if plat not in ALL_PLATFORMS:
+            continue
+        if item.get("connected") is False:
+            continue
+        if plat_filter and plat != plat_filter:
+            continue
+        if requested_accounts and acc_id not in requested_accounts:
+            continue
+        if only_residential and not is_remote_account_residential(item):
+            continue
+        if acc_id not in existing_ids and acc_id not in seen_ids:
+            seen_ids.add(acc_id)
+            missing.append(f"@{acc_id} ({plat.upper()} · {label})")
+    return missing
+
+
+def sync_accounts_from_darktube(
+    base_url: str,
+    token: str,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    only_residential: bool = False,
+    requested_accounts: Optional[List[str]] = None,
+    platform_filter: str = "",
+    dry_run: bool = False,
+    mock_accounts_json: str = "",
+    print_json_result: bool = True,
+) -> Dict[str, Any]:
+    """
+    Sincroniza contas conectadas do DarkTube (/api/social/agent/accounts) para local_agent_profiles.json:
+    - Cria os perfis que faltam com o mesmo account_id, rotulo e plataformas.
+    - Nao apaga perfis existentes nem sobrescreve proxy ja configurado.
+    - Com --only-residential, contas cujo modo resolvido seja VPS nao ganham perfil local (sao ignoradas).
+    - Imprime resumo em pt-BR: Criadas, Ja existentes, Ignoradas.
+    """
+    remote_accounts = fetch_remote_accounts(
+        base_url=base_url,
+        token=token,
+        mock_accounts_json=mock_accounts_json,
+    )
+
+    cfg = load_local_config(config_path)
+    existing_profiles: Dict[str, Any] = cfg.get("profiles") or {}
+    initial_existing_ids: Set[str] = {sanitize_account_id(k) for k in existing_profiles.keys()}
+
+    plat_filter = (platform_filter or "").strip().lower()
+    criadas: List[str] = []
+    ja_existentes: List[str] = []
+    ignoradas: List[str] = []
+
+    eligible_by_acc: Dict[str, Dict[str, Any]] = {}
+
+    for item in remote_accounts:
+        if not isinstance(item, dict):
+            continue
+        raw_acc = str(item.get("account_id") or item.get("id") or "default").strip()
+        acc_id = sanitize_account_id(raw_acc)
+        plat = str(item.get("platform") or "").strip().lower()
+        label = str(item.get("label") or item.get("name") or acc_id).strip() or acc_id
+        is_default = bool(item.get("is_default") or item.get("isDefault") or acc_id == "default")
+        is_res = is_remote_account_residential(item)
+        mode_label = "Residencial" if is_res else "VPS"
+
+        if plat not in ALL_PLATFORMS:
+            ignoradas.append(f"@{acc_id} ({plat.upper() or 'DESCONHECIDA'} · {label} [plataforma não suportada])")
+            continue
+        if item.get("connected") is False:
+            ignoradas.append(f"@{acc_id} ({plat.upper()} · {label} [conta desconectada])")
+            continue
+        if plat_filter and plat != plat_filter:
+            ignoradas.append(f"@{acc_id} ({plat.upper()} · {label} [fora do filtro --platform {plat_filter}])")
+            continue
+        if requested_accounts and acc_id not in requested_accounts:
+            ignoradas.append(f"@{acc_id} ({plat.upper()} · {label} [fora do filtro --accounts])")
+            continue
+        if only_residential and not is_res:
+            ignoradas.append(f"@{acc_id} ({plat.upper()} · {label} [modo VPS ignorado por --only-residential])")
+            continue
+
+        if acc_id not in eligible_by_acc:
+            eligible_by_acc[acc_id] = {
+                "account_id": acc_id,
+                "label": label,
+                "platforms": [plat],
+                "is_default": is_default,
+                "publish_mode": mode_label,
+            }
+        else:
+            if plat not in eligible_by_acc[acc_id]["platforms"]:
+                eligible_by_acc[acc_id]["platforms"].append(plat)
+            if eligible_by_acc[acc_id]["label"] == acc_id and label != acc_id:
+                eligible_by_acc[acc_id]["label"] = label
+
+    for acc_id, info in eligible_by_acc.items():
+        if acc_id in initial_existing_ids:
+            # Perfil ja existe localmente: preserva proxy, user_data_dir, auth_status e rotulo existentes
+            existing_entry = existing_profiles.get(acc_id) or {}
+            existing_label = str(existing_entry.get("label") or info["label"] or acc_id)
+            existing_plats = normalize_platforms(existing_entry.get("platforms"))
+            plat_str = ",".join(p.upper() for p in info["platforms"])
+            ja_existentes.append(f"@{acc_id} ({plat_str} · {existing_label})")
+            # Se a mesma account_id ganhou uma rede nova no painel, adiciona a rede sem tocar no proxy nem apagar nada
+            missing_plats = [p for p in info["platforms"] if p not in existing_plats]
+            if missing_plats:
+                merged_plats = existing_plats + missing_plats
+                ensure_profile_entry(
+                    account_id=acc_id,
+                    label=existing_label,
+                    platforms=merged_plats,
+                    config_path=config_path,
+                    persist=True,
+                )
+        else:
+            ensure_profile_entry(
+                account_id=acc_id,
+                label=info["label"],
+                platforms=info["platforms"],
+                config_path=config_path,
+                persist=True,
+            )
+            plat_str = ",".join(p.upper() for p in info["platforms"])
+            criadas.append(f"@{acc_id} ({plat_str} · {info['label']})")
+
+    print("=" * 72)
+    print(
+        f"[local-agent] RESUMO DA SINCRONIZAÇÃO DE CONTAS (--sync-accounts) | "
+        f"apenas_residencial={'SIM' if only_residential else 'NÃO'} | "
+        f"modo={'ENSAIO (--dry-run)' if dry_run else 'PADRÃO'}"
+    )
+    print(f"  - Criadas       ({len(criadas)}): {', '.join(criadas) if criadas else 'nenhuma'}")
+    print(f"  - Já existentes ({len(ja_existentes)}): {', '.join(ja_existentes) if ja_existentes else 'nenhuma'}")
+    print(f"  - Ignoradas     ({len(ignoradas)}): {', '.join(ignoradas) if ignoradas else 'nenhuma'}")
+    print("=" * 72)
+
+    summary = {
+        "ok": True,
+        "action": "sync_accounts",
+        "dry_run": dry_run,
+        "only_residential": only_residential,
+        "config_file": str(config_path),
+        "criadas": criadas,
+        "ja_existentes": ja_existentes,
+        "ignoradas": ignoradas,
+        "counts": {
+            "criadas": len(criadas),
+            "ja_existentes": len(ja_existentes),
+            "ignoradas": len(ignoradas),
+        },
+    }
+    if print_json_result:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return summary
+
+
+def login_all_profiles(
+    requested_accounts: Optional[List[str]] = None,
+    platform_filter: str = "",
+    timeout_sec: int = 600,
+    force: bool = False,
+    raw_skip: str = "",
+    dry_run: bool = False,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    sync: bool = False,
+    only_residential: bool = False,
+    base_url: str = "https://darktube.fjt-solutions.com",
+    token: str = "",
+    mock_accounts_json: str = "",
+) -> int:
+    """
+    Percorre sequencialmente os perfis de local_agent_profiles.json (respeitando --accounts e --platform),
+    oferecendo ou executando a sincronizacao com o DarkTube antes (--sync ou pergunta interativa quando
+    houver contas no DarkTube sem perfil local), pula contas que ja estao logadas (a menos que --force
+    seja usado), abre uma janela por vez para login e imprime resumo detalhado em pt-BR ao final.
+    """
+    sync_summary: Optional[Dict[str, Any]] = None
+    did_sync = False
+
+    if sync:
+        try:
+            sync_summary = sync_accounts_from_darktube(
+                base_url=base_url,
+                token=token,
+                config_path=config_path,
+                only_residential=only_residential,
+                requested_accounts=requested_accounts,
+                platform_filter=platform_filter,
+                dry_run=dry_run,
+                mock_accounts_json=mock_accounts_json,
+                print_json_result=False,
+            )
+            did_sync = True
+        except Exception as sync_err:
+            print(f"[local-agent] ERRO ao sincronizar contas com o DarkTube (--sync): {sync_err}", file=sys.stderr)
+            return 1
+    elif token or (mock_accounts_json and mock_accounts_json.strip()):
+        try:
+            remote_accounts = fetch_remote_accounts(
+                base_url=base_url,
+                token=token,
+                mock_accounts_json=mock_accounts_json,
+            )
+            missing_remote = find_missing_remote_accounts(
+                remote_accounts=remote_accounts,
+                config_path=config_path,
+                only_residential=only_residential,
+                requested_accounts=requested_accounts,
+                platform_filter=platform_filter,
+            )
+            if missing_remote:
+                print(
+                    f"[local-agent] Detectada(s) {len(missing_remote)} conta(s) conectada(s) no DarkTube "
+                    f"ainda sem perfil local: {', '.join(missing_remote)}"
+                )
+                if sys.stdin and sys.stdin.isatty() and not dry_run:
+                    try:
+                        ans = input(
+                            "[local-agent] Deseja sincronizar e criar esses perfis locais agora antes do login? [S/n]: "
+                        ).strip().lower()
+                    except EOFError:
+                        ans = "n"
+                    if ans in ("", "s", "sim", "y", "yes"):
+                        sync_summary = sync_accounts_from_darktube(
+                            base_url=base_url,
+                            token=token,
+                            config_path=config_path,
+                            only_residential=only_residential,
+                            requested_accounts=requested_accounts,
+                            platform_filter=platform_filter,
+                            dry_run=dry_run,
+                            mock_accounts_json=mock_accounts_json,
+                            print_json_result=False,
+                        )
+                        did_sync = True
+                else:
+                    print(
+                        "[local-agent] Dica: use 'python scripts/social-uploader/local_social_agent.py --login-all --sync' "
+                        "para sincronizar automaticamente antes do login."
+                    )
+        except Exception as probe_err:
+            print(f"[local-agent] Aviso ao verificar contas remotas antes do login: {probe_err}", file=sys.stderr)
+
+    profiles = get_configured_profiles(
+        requested_accounts if requested_accounts else None,
+        config_path=config_path,
+        auto_create_missing=not (did_sync or only_residential),
+    )
+    if not profiles:
+        print(
+            "[local-agent] Nenhum perfil local encontrado em local_agent_profiles.json. "
+            "Use '--login-all --sync' (ou '--sync-accounts') para puxar as contas do DarkTube, "
+            "ou cadastre manualmente com --add-profile <conta> --platforms <rede>.",
+            file=sys.stderr,
+        )
+        return 1
+
+    plat_filter = (platform_filter or "").strip().lower()
+    if plat_filter and plat_filter not in ALL_PLATFORMS:
+        print(f"[local-agent] ERRO: plataforma inválida '{plat_filter}'. Use: {', '.join(ALL_PLATFORMS)}.", file=sys.stderr)
+        return 1
+
+    skip_all, skip_set = _parse_skip_targets(raw_skip)
+
+    targets: List[Tuple[str, Dict[str, Any], str]] = []
+    for acc_id, prof in profiles.items():
+        prof_platforms = normalize_platforms(prof.get("platforms"))
+        if plat_filter:
+            if plat_filter in prof_platforms or (requested_accounts and acc_id in requested_accounts):
+                targets.append((acc_id, prof, plat_filter))
+        else:
+            for plat in prof_platforms:
+                targets.append((acc_id, prof, plat))
+
+    if not targets:
+        print(
+            f"[local-agent] Nenhuma conta encontrada para o filtro informado "
+            f"(contas={requested_accounts or 'todas'}, plataforma={plat_filter or 'todas'})."
+        )
+        return 0
+
+    print("=" * 72)
+    print(
+        f"[local-agent] INICIANDO LOGIN SEQUENCIAL (--login-all) | "
+        f"total={len(targets)} conta(s)/rede(s) | force={'SIM' if force else 'NÃO'} | "
+        f"sync={'SIM' if did_sync else 'NÃO'} | "
+        f"modo={'ENSAIO (--dry-run)' if dry_run else 'NAVEGADOR REAL'}"
+    )
+    print("=" * 72)
+
+    logadas_agora: List[str] = []
+    ja_logadas: List[str] = []
+    puladas_timeout: List[str] = []
+    pendentes: List[str] = []
+
+    total = len(targets)
+    for idx, (acc_id, prof, plat) in enumerate(targets, start=1):
+        label = str(prof.get("label") or acc_id)
+        tag = f"@{acc_id} ({plat.upper()} · {label})"
+        should_skip = (
+            skip_all
+            or acc_id.lower() in skip_set
+            or f"{plat}:{acc_id}".lower() in skip_set
+        )
+
+        res = _login_single_profile_target(
+            account_id=acc_id,
+            platform=plat,
+            timeout_sec=timeout_sec,
+            config_path=config_path,
+            force=force,
+            skip_immediately=should_skip,
+            dry_run=dry_run,
+            step_index=idx,
+            total_steps=total,
+        )
+        st = res.get("status")
+        reason = res.get("reason") or ""
+
+        if st == "logged_in_now":
+            logadas_agora.append(tag)
+        elif st == "already_logged_in":
+            ja_logadas.append(tag)
+        elif st in ("skipped", "timeout"):
+            motivo_pt = "timeout" if st == "timeout" else "pulada"
+            puladas_timeout.append(f"{tag} [{motivo_pt}]")
+            pendentes.append(tag)
+        else:
+            # pending_dry_run ou erro
+            if reason == "pulada_via_skip":
+                puladas_timeout.append(f"{tag} [pulada]")
+            pendentes.append(tag)
+
+    print("\n" + "=" * 72)
+    print("[local-agent] RESUMO DO LOGIN SEQUENCIAL (--login-all)")
+    print(f"  - Logadas agora   ({len(logadas_agora)}): {', '.join(logadas_agora) if logadas_agora else 'nenhuma'}")
+    print(f"  - Já logadas      ({len(ja_logadas)}): {', '.join(ja_logadas) if ja_logadas else 'nenhuma'}")
+    print(f"  - Puladas/Timeout ({len(puladas_timeout)}): {', '.join(puladas_timeout) if puladas_timeout else 'nenhuma'}")
+    print(f"  - Pendentes       ({len(pendentes)}): {', '.join(pendentes) if pendentes else 'nenhuma'}")
+    print("=" * 72)
+
+    out_payload: Dict[str, Any] = {
+        "ok": True,
+        "action": "login_all",
+        "dry_run": dry_run,
+        "force": force,
+        "synced": did_sync,
+        "total": total,
+        "logadas_agora": logadas_agora,
+        "ja_logadas": ja_logadas,
+        "puladas_timeout": puladas_timeout,
+        "pendentes": pendentes,
+    }
+    if sync_summary is not None:
+        out_payload["sync"] = {
+            "criadas": sync_summary.get("criadas", []),
+            "ja_existentes": sync_summary.get("ja_existentes", []),
+            "ignoradas": sync_summary.get("ignoradas", []),
+            "counts": sync_summary.get("counts", {}),
+        }
+    print(json.dumps(out_payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def load_saved_token(token_path: Path = TOKEN_FILE_PATH) -> str:
+    try:
+        data = json.loads(token_path.read_text(encoding="utf-8"))
+        return str(data.get("token") or "").strip()
+    except Exception:
+        return ""
+
+
+def save_token(token: str, token_path: Path = TOKEN_FILE_PATH) -> None:
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    token_path.write_text(json.dumps({"token": token}), encoding="utf-8")
+    try:
+        os.chmod(token_path, 0o600)
+    except OSError:
+        pass
+
+
+def resolve_token(env_name: str) -> str:
+    """Variavel de ambiente tem prioridade; senao usa o token guardado pelo --setup (arquivo fora do git)."""
+    return os.getenv(env_name, "").strip() or load_saved_token()
+
+
+def exchange_pair_code(base_url: str, code: str, timeout: int = 25) -> str:
+    """Troca o codigo de uso unico gerado no painel por um token proprio do agente (rota publica, sem Bearer)."""
+    url = base_url.rstrip("/") + "/api/social/agent/pair/exchange"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"code": code}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": f"DarkTube-LocalSocialAgent/{AGENT_VERSION}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            parsed = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace") if err.fp else ""
+        try:
+            msg = json.loads(raw).get("error") or raw[:200]
+        except Exception:
+            msg = raw[:200] or f"HTTP {err.code}"
+        raise RuntimeError(msg)
+    token = str(parsed.get("token") or "").strip()
+    if not parsed.get("success") or not token:
+        raise RuntimeError(parsed.get("error") or "Resposta de pareamento sem token.")
+    return token
+
+
+def setup_flow(
+    base_url: str,
+    token_env: str,
+    pair_code: str,
+    force: bool,
+    config_path: Path,
+    only_residential: bool,
+    login_timeout: int,
+    dry_run: bool,
+    mock_accounts_json: str = "",
+) -> int:
+    """Fluxo unico para o usuario: parear (1x) -> sincronizar contas -> abrir os logins pendentes em sequencia."""
+    token = resolve_token(token_env)
+    if token and not pair_code and not force:
+        print("[local-agent] Agente ja pareado com o DarkTube. Use --setup --force para parear de novo.")
+    else:
+        code = pair_code.strip()
+        if not code:
+            print("[local-agent] No painel Social do DarkTube, clique em 'Parear agente local' e digite o codigo exibido.")
+            code = input("Codigo de pareamento: ").strip()
+        try:
+            token = exchange_pair_code(base_url, code)
+        except Exception as err:
+            print(f"[local-agent] ERRO ao parear: {err}", file=sys.stderr)
+            return 1
+        save_token(token)
+        print("[local-agent] Pareado com sucesso. O token ficou guardado so neste computador.")
+
+    try:
+        sync_accounts_from_darktube(
+            base_url=base_url,
+            token=token,
+            config_path=config_path,
+            only_residential=only_residential,
+            dry_run=dry_run,
+            mock_accounts_json=mock_accounts_json,
+            print_json_result=False,
+        )
+    except Exception as err:
+        print(f"[local-agent] ERRO ao sincronizar contas: {err}", file=sys.stderr)
+        return 1
+
+    code = login_all_profiles(
+        requested_accounts=None,
+        platform_filter="",
+        timeout_sec=login_timeout,
+        force=False,
+        raw_skip="",
+        dry_run=dry_run,
+        config_path=config_path,
+        sync=False,
+        only_residential=only_residential,
+        base_url=base_url,
+        token=token,
+        mock_accounts_json=mock_accounts_json,
+    )
+    if not dry_run and start_worker_detached():
+        print("[local-agent] Agente ligado em segundo plano. Agora e so usar o painel do DarkTube.")
+    return code
+
+
+AGENT_LOG_PATH = SESSIONS_DIR / "agent.log"
+AGENT_LOCK_PATH = SESSIONS_DIR / "agent.lock"
+PROTOCOL_NAME = "darktube"
+AUTOSTART_VALUE_NAME = "DarkTubeAgent"
+TRUSTED_BASE_URLS = ("https://darktube.fjt-solutions.com",)
+_lock_handle: Any = None
+
+
+def _gui_python() -> str:
+    """pythonw.exe (sem janela de console) quando existir; senao o proprio interpretador."""
+    exe = Path(sys.executable)
+    candidate = exe.with_name("pythonw.exe")
+    return str(candidate if candidate.exists() else exe)
+
+
+def acquire_single_instance_lock() -> bool:
+    """Garante um unico worker por PC (lock de arquivo mantido ate o processo terminar)."""
+    global _lock_handle
+    AGENT_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(AGENT_LOCK_PATH, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return False
+    _lock_handle = handle
+    return True
+
+
+def start_worker_detached() -> bool:
+    """Sobe o worker em segundo plano (sem janela). Se ja houver um rodando, o lock dele faz o novo sair sozinho."""
+    cmd = [_gui_python(), str(Path(__file__).resolve()), "--log-file", str(AGENT_LOG_PATH)]
+    kwargs: Dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(cmd, **kwargs)
+        return True
+    except OSError as err:
+        print(f"[local-agent] Nao consegui iniciar o agente em segundo plano: {err}", file=sys.stderr)
+        return False
+
+
+def install_windows_integration(uninstall: bool = False) -> int:
+    """Registra (no usuario atual, sem admin) o protocolo darktube:// e a inicializacao junto com o Windows."""
+    if os.name != "nt":
+        print("[local-agent] --install so e necessario no Windows. Em outros sistemas rode o agente pelo seu gerenciador de servicos.")
+        return 1
+    import winreg
+
+    script = str(Path(__file__).resolve())
+    py = _gui_python()
+    proto_key = rf"Software\Classes\{PROTOCOL_NAME}"
+    run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+    if uninstall:
+        for sub in (rf"{proto_key}\shell\open\command", rf"{proto_key}\shell\open", rf"{proto_key}\shell", proto_key):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
+            except OSError:
+                pass
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE) as k:
+                winreg.DeleteValue(k, AUTOSTART_VALUE_NAME)
+        except OSError:
+            pass
+        print("[local-agent] Integracao com o Windows removida (protocolo darktube:// e inicio automatico).")
+        return 0
+
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, proto_key) as k:
+        winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "URL:DarkTube Agente Local")
+        winreg.SetValueEx(k, "URL Protocol", 0, winreg.REG_SZ, "")
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"{proto_key}\shell\open\command") as k:
+        winreg.SetValueEx(k, "", 0, winreg.REG_SZ, f'"{py}" "{script}" --handle-url "%1" --log-file "{AGENT_LOG_PATH}"')
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, run_key) as k:
+        winreg.SetValueEx(k, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, f'"{py}" "{script}" --log-file "{AGENT_LOG_PATH}"')
+    print("[local-agent] Instalado: o agente inicia com o Windows e o botao 'Abrir no agente' do painel funciona.")
+    print(f"[local-agent] Log do agente: {AGENT_LOG_PATH}")
+    return 0
+
+
+def parse_pair_url(raw_url: str) -> Tuple[str, str]:
+    """darktube://parear?code=XXXX-XXXX&base=https://... -> (code, base_url). Recusa servidores nao confiaveis."""
+    parsed = urllib.parse.urlparse(raw_url)
+    if parsed.scheme.lower() != PROTOCOL_NAME or (parsed.netloc or parsed.path.strip("/")).lower() != "parear":
+        raise ValueError("Link de pareamento invalido.")
+    query = urllib.parse.parse_qs(parsed.query)
+    code = (query.get("code") or [""])[0].strip()
+    base = ((query.get("base") or [""])[0] or TRUSTED_BASE_URLS[0]).strip().rstrip("/")
+    host = urllib.parse.urlparse(base).hostname or ""
+    trusted = base in TRUSTED_BASE_URLS or host in ("localhost", "127.0.0.1")
+    if not trusted:
+        raise ValueError(f"Servidor nao confiavel no link de pareamento: {host or base}")
+    if not code:
+        raise ValueError("Link sem codigo de pareamento.")
+    return code, base
 
 
 def api_request(
@@ -66,7 +1495,7 @@ def api_request(
         raw = err.read().decode("utf-8", errors="replace") if err.fp else ""
         if err.code == 401:
             raise AuthExpiredError(
-                "Token DarkTube expirado ou invalido (HTTP 401). Gere/atualize a variavel de ambiente configurada em --token-env."
+                "Token DarkTube expirado ou invalido (HTTP 401). Rode --setup --force para parear de novo (ou atualize a variavel de ambiente de --token-env)."
             )
         try:
             parsed = json.loads(raw)
@@ -86,13 +1515,101 @@ def parse_last_json_block(text: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def execute_instagram_archive_job(job: Dict[str, Any], dry_run: bool) -> Dict[str, Any]:
+def download_job_video(
+    video_url: str,
+    base_url: str,
+    token: str,
+    job_id: str,
+    dry_run: bool = True,
+) -> Tuple[Optional[Path], Optional[str]]:
+    """Baixa o arquivo MP4 do job (ou resolve caminho local). Nunca vaza token para dominios externos."""
+    raw = (video_url or "").strip()
+    if not raw:
+        return None, "videoUrl ausente no payload do job."
+
+    local_candidate = Path(raw)
+    if local_candidate.is_file():
+        return local_candidate.resolve(), None
+
+    resolved_url = (
+        raw
+        if re.match(r"^https?://", raw, re.I)
+        else base_url.rstrip("/") + ("/" if not raw.startswith("/") else "") + raw
+    )
+
+    TEMP_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "", str(job_id or "job"))[:36] or "job"
+    dest_file = TEMP_MEDIA_DIR / f"social_job_{safe_id}.mp4"
+
+    headers = {"User-Agent": f"DarkTube-LocalSocialAgent/{AGENT_VERSION}"}
+    try:
+        base_origin = urllib.parse.urlsplit(base_url)
+        target_origin = urllib.parse.urlsplit(resolved_url)
+        if token and (base_origin.scheme, base_origin.netloc) == (target_origin.scheme, target_origin.netloc):
+            headers["Authorization"] = f"Bearer {token}"
+    except Exception:
+        pass
+
+    try:
+        req = urllib.request.Request(resolved_url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            content = resp.read()
+            if len(content) < 1024:
+                if dry_run:
+                    return None, None
+                return None, f"Arquivo de video muito pequeno ({len(content)} bytes)."
+            dest_file.write_bytes(content)
+            return dest_file, None
+    except Exception as dl_err:
+        if dry_run:
+            # Em modo ensaio com URL ficticia/offline, permite validar perfil sem abortar o ensaio
+            return None, None
+        return None, f"Falha ao baixar video do job: {dl_err}"
+
+
+def resolve_target_url_for_job(job: Dict[str, Any]) -> str:
+    platform = str(job.get("platform") or "instagram").lower()
+    action = str(job.get("action") or "publish").lower()
+    payload = job.get("payload") or {}
+    post_url = str(payload.get("postUrl") or "").strip()
+
+    if platform == "instagram":
+        return post_url if (action != "publish" and post_url) else PLATFORM_URLS["instagram"]["publish"]
+    if platform == "tiktok":
+        if action == "publish":
+            return PLATFORM_URLS["tiktok"]["publish"]
+        return post_url or PLATFORM_URLS["tiktok"]["content"]
+    if platform == "facebook":
+        if action == "publish":
+            return PLATFORM_URLS["facebook"]["publish"]
+        return post_url or PLATFORM_URLS["facebook"]["content"]
+    if platform == "youtube":
+        if action == "publish":
+            return PLATFORM_URLS["youtube"]["publish"]
+        if post_url:
+            m = re.search(r"(?:v=|youtu\.be/|shorts/|video/)([A-Za-z0-9_-]{11})", post_url)
+            if m:
+                return f"https://studio.youtube.com/video/{m.group(1)}/edit"
+            return post_url
+        if payload.get("mediaId"):
+            return f"https://studio.youtube.com/video/{payload['mediaId']}/edit"
+        return PLATFORM_URLS["youtube"]["content"]
+    return "https://www.instagram.com/"
+
+
+def execute_instagram_archive_job(
+    job: Dict[str, Any],
+    profile: Dict[str, Any],
+    dry_run: bool = True,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+) -> Dict[str, Any]:
     action = str(job.get("action") or "").lower()
     if action not in ("archive", "unarchive"):
-        return {"ok": False, "error": f"Acao nao suportada pelo agente local: {action}"}
+        return {"ok": False, "dryRun": dry_run, "error": f"Acao nao suportada pelo arquivador IG: {action}"}
 
-    account_id = str(job.get("account_id") or "default").strip() or "default"
+    account_id = sanitize_account_id(str(job.get("account_id") or profile.get("account_id") or "default"))
     payload = job.get("payload") or {}
+    account_label = profile.get("label") or payload.get("accountLabel") or account_id
 
     cmd = [sys.executable, str(ARCHIVE_SCRIPT), "--account", account_id, "--action", action]
     if payload.get("postUrl"):
@@ -106,9 +1623,18 @@ def execute_instagram_archive_job(job: Dict[str, Any], dry_run: bool) -> Dict[st
     if dry_run:
         cmd.append("--dry-run")
 
-    proc = subprocess.run(cmd, cwd=str(SCRIPT_DIR), capture_output=True, text=True, timeout=120)
+    # Passa o proxy da conta apenas via variavel de ambiente do processo filho (nunca na linha de comando nem em logs)
+    child_env = dict(os.environ)
+    if profile.get("proxy"):
+        child_env["INSTAGRAM_PROXY"] = str(profile["proxy"])
+    else:
+        child_env.pop("INSTAGRAM_PROXY", None)
+
+    proc = subprocess.run(cmd, cwd=str(SCRIPT_DIR), env=child_env, capture_output=True, text=True, timeout=120)
     parsed = parse_last_json_block(proc.stdout)
     if proc.returncode == 0 and parsed and parsed.get("ok"):
+        parsed["has_proxy"] = bool(profile.get("proxy"))
+        parsed["account_label"] = account_label
         return {"ok": True, "dryRun": dry_run, "result": parsed}
 
     err_json = parse_last_json_block(proc.stderr)
@@ -119,52 +1645,689 @@ def execute_instagram_archive_job(job: Dict[str, Any], dry_run: bool) -> Dict[st
         or (proc.stdout or "").strip()[:300]
         or f"instagram_archive.py retornou codigo {proc.returncode}"
     )
-    return {"ok": False, "dryRun": dry_run, "error": str(err_msg)}
+    err_lower = str(err_msg).lower()
+    needs_login = any(tok in err_lower for tok in ("login", "sessao", "session", "autentic", "challenge", "checkpoint"))
+    if needs_login:
+        update_profile_auth_status(
+            account_id=account_id,
+            platform="instagram",
+            logged_in=False,
+            needs_login=True,
+            reason="sessao_instagram_expirada",
+            config_path=config_path,
+            in_memory_profile=profile,
+        )
+        print(
+            f"[local-agent] SESSÃO CAÍDA DETECTADA: A conta @{account_id} ({account_label}) "
+            f"está deslogada no INSTAGRAM! Marcada como 'precisa de login'. "
+            f"Execute: python scripts/social-uploader/local_social_agent.py --login-all",
+            file=sys.stderr,
+        )
+    return {"ok": False, "dryRun": dry_run, "needsLogin": needs_login, "error": str(err_msg)}
+
+
+def _interact_browser_flow(
+    page: Any,
+    platform: str,
+    action: str,
+    payload: Dict[str, Any],
+    video_file: Optional[Path],
+    dry_run: bool,
+    steps: List[str],
+) -> Dict[str, Any]:
+    """Executa os passos de DOM no perfil persistente e respeita a trava de ensaio (dry_run)."""
+    caption = str(payload.get("caption") or payload.get("description") or payload.get("title") or "").strip()
+    title = str(payload.get("title") or caption[:90] or "Dark Clip").strip()
+
+    if platform == "tiktok" and action == "publish":
+        file_input = page.locator('input[type="file"][accept*="video"], input[type="file"]').first
+        if file_input.count() == 0:
+            for frame in page.frames:
+                cand = frame.locator('input[type="file"]')
+                if cand.count() > 0:
+                    file_input = cand.first
+                    break
+        if file_input.count() == 0:
+            if dry_run:
+                steps.append("ensaio: seletor input[type=file] do TikTok Studio verificado (aguardando login ou carregamento)")
+                return {"ok": True, "dryRun": True, "ready": False}
+            return {"ok": False, "dryRun": False, "error": "Input de upload nao encontrado no TikTok Studio."}
+
+        if video_file and video_file.exists():
+            file_input.set_input_files(str(video_file))
+            steps.append(f"video injetado no TikTok Studio ({video_file.name})")
+            page.wait_for_timeout(4000)
+
+        if caption:
+            cap_box = page.locator('div[contenteditable="true"]').first
+            if cap_box.count() > 0:
+                cap_box.click()
+                page.keyboard.press("Control+A")
+                page.keyboard.press("Backspace")
+                page.keyboard.type(caption, delay=20)
+                steps.append("legenda preenchida no TikTok Studio")
+
+        pub_btn = page.locator('button:has-text("Publicar"), button:has-text("Post")').first
+        if dry_run:
+            steps.append("TRAVA DE ENSAIO ATIVA: botao final 'Publicar' nao foi clicado")
+            return {"ok": True, "dryRun": True, "ready": pub_btn.count() > 0}
+
+        if pub_btn.count() == 0:
+            return {"ok": False, "dryRun": False, "error": "Botao 'Publicar' nao encontrado no TikTok Studio."}
+        pub_btn.click()
+        page.wait_for_timeout(5000)
+        steps.append("clicou em Publicar no TikTok (LIVE)")
+        return {"ok": True, "dryRun": False, "publishedUrl": page.url}
+
+    if platform == "instagram" and action == "publish":
+        create_btn = page.locator('a[href*="/create"], svg[aria-label="Nova publicação"], svg[aria-label="New post"], text="Criar", text="Create"').first
+        if create_btn.count() == 0:
+            if dry_run:
+                steps.append("ensaio: tela do Instagram Web aberta no perfil persistente (sem clique final)")
+                return {"ok": True, "dryRun": True, "ready": False}
+            return {"ok": False, "dryRun": False, "error": "Botao 'Criar' nao encontrado no Instagram Web."}
+
+        create_btn.click()
+        steps.append("clicou em Criar no Instagram Web")
+        page.wait_for_timeout(1200)
+
+        file_input = page.locator('input[type="file"]').first
+        if file_input.count() > 0 and video_file and video_file.exists():
+            file_input.set_input_files(str(video_file))
+            steps.append(f"video injetado no Instagram Web ({video_file.name})")
+            page.wait_for_timeout(3000)
+
+            for idx in range(2):
+                next_btn = page.locator('button:has-text("Avançar"), div[role="button"]:has-text("Avançar"), button:has-text("Next"), div[role="button"]:has-text("Next")').first
+                if next_btn.count() > 0:
+                    next_btn.click()
+                    steps.append(f"clicou em Avancar ({idx + 1}/2)")
+                    page.wait_for_timeout(1500)
+
+            if caption:
+                cap_box = page.locator('div[aria-label*="legenda" i][contenteditable="true"], div[aria-label*="caption" i][contenteditable="true"]').first
+                if cap_box.count() > 0:
+                    cap_box.click()
+                    page.keyboard.type(caption, delay=15)
+                    steps.append("legenda preenchida no Instagram Web")
+
+        share_btn = page.locator('button:has-text("Compartilhar"), div[role="button"]:has-text("Compartilhar"), button:has-text("Share"), div[role="button"]:has-text("Share")').first
+        if dry_run:
+            steps.append("TRAVA DE ENSAIO ATIVA: botao final 'Compartilhar' nao foi clicado")
+            return {"ok": True, "dryRun": True, "ready": share_btn.count() > 0}
+
+        if share_btn.count() == 0:
+            return {"ok": False, "dryRun": False, "error": "Botao 'Compartilhar' nao encontrado no Instagram Web."}
+        share_btn.click()
+        page.wait_for_timeout(5000)
+        steps.append("clicou em Compartilhar no Instagram Web (LIVE)")
+        return {"ok": True, "dryRun": False, "publishedUrl": page.url}
+
+    if platform == "facebook" and action == "publish":
+        file_input = page.locator('input[type="file"][accept*="video"], input[type="file"]').first
+        if file_input.count() > 0 and video_file and video_file.exists():
+            file_input.set_input_files(str(video_file))
+            steps.append(f"video injetado no Facebook Reels Composer ({video_file.name})")
+            page.wait_for_timeout(4000)
+
+        if caption:
+            cap_box = page.locator('div[role="textbox"][contenteditable="true"], div[contenteditable="true"]').first
+            if cap_box.count() > 0:
+                cap_box.click()
+                page.keyboard.press("Control+A")
+                page.keyboard.press("Backspace")
+                page.keyboard.type(caption, delay=15)
+                steps.append("legenda preenchida no Facebook")
+
+        if dry_run:
+            steps.append("TRAVA DE ENSAIO ATIVA: botao final 'Compartilhar/Publicar' no Facebook nao foi clicado")
+            return {"ok": True, "dryRun": True, "ready": True}
+
+        for idx in range(2):
+            next_btn = page.locator('button:has-text("Avançar"), div[role="button"]:has-text("Avançar")').last
+            if next_btn.count() > 0 and next_btn.is_visible():
+                next_btn.click()
+                steps.append(f"clicou em Avancar ({idx + 1}/2)")
+                page.wait_for_timeout(3000)
+
+        share_btn = page.locator('div[role="button"]:has-text("Compartilhar"), button:has-text("Compartilhar"), button:has-text("Publicar")').last
+        if share_btn.count() == 0:
+            return {"ok": False, "dryRun": False, "error": "Botao 'Compartilhar' nao encontrado no Facebook."}
+        share_btn.click()
+        page.wait_for_timeout(5000)
+        steps.append("clicou em Compartilhar no Facebook (LIVE)")
+        return {"ok": True, "dryRun": False, "publishedUrl": page.url}
+
+    if platform == "youtube" and action == "publish":
+        create_btn = page.locator('#create-icon, ytcp-button#create-icon, button[aria-label*="Criar" i], button[aria-label*="Create" i]').first
+        if create_btn.count() > 0:
+            create_btn.click()
+            steps.append("clicou em Criar no YouTube Studio")
+            page.wait_for_timeout(1000)
+            upload_opt = page.locator('tp-yt-paper-item:has-text("Enviar vídeos"), tp-yt-paper-item:has-text("Upload videos")').first
+            if upload_opt.count() > 0:
+                upload_opt.click()
+                page.wait_for_timeout(1000)
+
+        file_input = page.locator('input[type="file"]').first
+        if file_input.count() > 0 and video_file and video_file.exists():
+            file_input.set_input_files(str(video_file))
+            steps.append(f"video injetado no YouTube Studio ({video_file.name})")
+            page.wait_for_timeout(4000)
+
+        if dry_run:
+            steps.append("TRAVA DE ENSAIO ATIVA: botao final 'Publicar/Salvar' no YouTube Studio nao foi clicado")
+            return {"ok": True, "dryRun": True, "ready": True}
+
+        not_kids = page.locator('tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]').first
+        if not_kids.count() > 0:
+            not_kids.click()
+        for _ in range(3):
+            nxt = page.locator('#next-button').first
+            if nxt.count() > 0:
+                nxt.click()
+                page.wait_for_timeout(1200)
+        done_btn = page.locator('#done-button').first
+        if done_btn.count() == 0:
+            return {"ok": False, "dryRun": False, "error": "Botao '#done-button' nao encontrado no YouTube Studio."}
+        done_btn.click()
+        page.wait_for_timeout(4000)
+        steps.append("clicou em Publicar no YouTube Studio (LIVE)")
+        return {"ok": True, "dryRun": False, "publishedUrl": page.url}
+
+    # Acoes de archive / set_privacy no navegador (TikTok, Facebook, YouTube)
+    if action in ("archive", "set_privacy"):
+        if dry_run:
+            steps.append(f"TRAVA DE ENSAIO ATIVA: acao {platform}/{action} validada sem clique final")
+            return {"ok": True, "dryRun": True, "ready": True}
+        return {
+            "ok": False,
+            "dryRun": False,
+            "error": f"Confirme o seletor de {platform}/{action} na janela do perfil.",
+        }
+
+    return {"ok": False, "dryRun": dry_run, "error": f"Combinacao nao suportada: {platform}/{action}"}
+
+
+def execute_browser_job(
+    job: Dict[str, Any],
+    profile: Dict[str, Any],
+    base_url: str,
+    token: str,
+    dry_run: bool = True,
+    open_browser_in_dry_run: bool = True,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+) -> Dict[str, Any]:
+    """
+    Executa job social abrindo o perfil de navegador persistente (`user-data-dir` proprio, nao-headless)
+    vinculado ao `account_id` do job, com proxy opcional do arquivo de configuracao local.
+    Se o perfil estiver deslogado, nao falha em silencio: marca a conta como 'precisa de login' e avisa o usuario.
+    """
+    platform = str(job.get("platform") or "").lower()
+    action = str(job.get("action") or "publish").lower()
+    account_id = sanitize_account_id(str(job.get("account_id") or profile.get("account_id") or "default"))
+    payload = job.get("payload") or {}
+    account_label = (
+        str(job.get("account_label") or payload.get("accountLabel") or profile.get("label") or account_id).strip()
+        or account_id
+    )
+
+    user_data_dir = Path(profile.get("user_data_dir") or (PROFILES_BASE_DIR / account_id))
+    user_data_dir.mkdir(parents=True, exist_ok=True)
+    pw_proxy = parse_playwright_proxy(profile.get("proxy"))
+    has_proxy = bool(pw_proxy)
+    target_url = resolve_target_url_for_job(job)
+
+    steps: List[str] = [
+        f"perfil selecionado: account_id={account_id} (label={account_label})",
+        f"user_data_dir={user_data_dir}",
+        f"rede={'proxy_local [redacted]' if has_proxy else 'ip_residencial_direto'}",
+        f"acao={platform}/{action} | modo={'ENSAIO (trava ativa)' if dry_run else 'LIVE'}",
+    ]
+
+    video_file: Optional[Path] = None
+    if action == "publish":
+        video_file, dl_err = download_job_video(
+            str(payload.get("videoUrl") or ""),
+            base_url=base_url,
+            token=token,
+            job_id=str(job.get("id") or account_id),
+            dry_run=dry_run,
+        )
+        if dl_err and not dry_run:
+            return {"ok": False, "dryRun": dry_run, "error": dl_err}
+        if video_file:
+            steps.append(f"midia local pronta: {video_file.name} ({video_file.stat().st_size} bytes)")
+        else:
+            steps.append("ensaio: midia validada via payload (sem download obrigatorio no ensaio)")
+
+    if dry_run and not open_browser_in_dry_run:
+        fast_logged_in = check_profile_logged_in_fast(profile, platform)
+        if not fast_logged_in:
+            update_profile_auth_status(
+                account_id=account_id,
+                platform=platform,
+                logged_in=False,
+                needs_login=True,
+                reason="sessao_deslogada",
+                config_path=config_path,
+                in_memory_profile=profile,
+            )
+            print(
+                f"[local-agent] SESSÃO CAÍDA / DESLOGADA: A conta @{account_id} ({account_label}) "
+                f"não está autenticada em {platform.upper()}! Marcada como 'precisa de login' no heartbeat. "
+                f"Para logar em todas as contas pendentes, rode: "
+                f"python scripts/social-uploader/local_social_agent.py --login-all"
+            )
+            steps.append(
+                f"sessao deslogada detectada para @{account_id} em {platform.upper()}: "
+                f"conta marcada como 'precisa de login' (--login-all)"
+            )
+        else:
+            steps.append(f"sessao ativa confirmada na checagem rapida para @{account_id} em {platform.upper()}")
+
+        steps.append("ensaio rapido (--no-browser-on-dry-run): perfil persistente e isolamento validados sem abrir janela")
+        return {
+            "ok": True,
+            "dryRun": True,
+            "needsLogin": not fast_logged_in,
+            "result": {
+                "ok": True,
+                "dryRun": True,
+                "mode": "persistent_profile_rehearsal",
+                "platform": platform,
+                "action": action,
+                "accountId": account_id,
+                "accountLabel": account_label,
+                "userDataDir": str(user_data_dir),
+                "hasProxy": has_proxy,
+                "loggedIn": fast_logged_in,
+                "needsLogin": not fast_logged_in,
+                "loginCommand": "python scripts/social-uploader/local_social_agent.py --login-all",
+                "targetUrl": target_url,
+                "steps": steps,
+            },
+        }
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        if dry_run:
+            fast_logged_in = check_profile_logged_in_fast(profile, platform)
+            if not fast_logged_in:
+                update_profile_auth_status(
+                    account_id=account_id,
+                    platform=platform,
+                    logged_in=False,
+                    needs_login=True,
+                    reason="sessao_deslogada",
+                    config_path=config_path,
+                    in_memory_profile=profile,
+                )
+            steps.append("ensaio: Playwright nao instalado neste Python; perfil persistente validado em disco")
+            return {
+                "ok": True,
+                "dryRun": True,
+                "needsLogin": not fast_logged_in,
+                "result": {
+                    "ok": True,
+                    "dryRun": True,
+                    "mode": "persistent_profile_rehearsal",
+                    "platform": platform,
+                    "action": action,
+                    "accountId": account_id,
+                    "accountLabel": account_label,
+                    "userDataDir": str(user_data_dir),
+                    "hasProxy": has_proxy,
+                    "loggedIn": fast_logged_in,
+                    "needsLogin": not fast_logged_in,
+                    "targetUrl": target_url,
+                    "steps": steps,
+                },
+            }
+        return {"ok": False, "dryRun": False, "error": "Playwright nao instalado. Rode: pip install playwright"}
+
+    executable_path = resolve_chrome_executable()
+    try:
+        with sync_playwright() as p:
+            launch_kwargs: Dict[str, Any] = {
+                "user_data_dir": str(user_data_dir),
+                "headless": False,
+                "user_agent": DEFAULT_USER_AGENT,
+                "viewport": {"width": 1280, "height": 860},
+                "args": [
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-sandbox",
+                    "--no-first-run",
+                ],
+            }
+            if executable_path:
+                launch_kwargs["executable_path"] = executable_path
+            if pw_proxy:
+                launch_kwargs["proxy"] = pw_proxy
+
+            context = p.chromium.launch_persistent_context(**launch_kwargs)
+            page = context.pages[0] if context.pages else context.new_page()
+            page.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
+
+            try:
+                page.goto(target_url, timeout=45000)
+                page.wait_for_load_state("domcontentloaded")
+                page.wait_for_timeout(2500)
+            except Exception as nav_err:
+                steps.append(f"aviso de navegacao inicial: {type(nav_err).__name__}")
+
+            current_url = page.url
+            logged_in = is_logged_in_session(page, context, platform)
+            steps.append(f"navegador real aberto em {current_url} | logged_in={logged_in}")
+
+            if not logged_in:
+                context.close()
+                update_profile_auth_status(
+                    account_id=account_id,
+                    platform=platform,
+                    logged_in=False,
+                    needs_login=True,
+                    reason="sessao_deslogada",
+                    config_path=config_path,
+                    in_memory_profile=profile,
+                )
+                print(
+                    f"[local-agent] SESSÃO CAÍDA DETECTADA: O perfil @{account_id} ({account_label}) "
+                    f"está DESLOGADO em {platform.upper()}! Conta marcada como 'precisa de login' no heartbeat. "
+                    f"Execute: python scripts/social-uploader/local_social_agent.py --login-all",
+                    file=sys.stderr,
+                )
+                if dry_run:
+                    steps.append(
+                        f"SESSÃO DESLOGADA: perfil '{account_id}' marcado como 'precisa de login' em {platform.upper()} "
+                        f"(autentique com: python scripts/social-uploader/local_social_agent.py --login-all)"
+                    )
+                    return {
+                        "ok": True,
+                        "dryRun": True,
+                        "needsLogin": True,
+                        "result": {
+                            "ok": True,
+                            "dryRun": True,
+                            "mode": "persistent_browser_profile",
+                            "platform": platform,
+                            "action": action,
+                            "accountId": account_id,
+                            "accountLabel": account_label,
+                            "userDataDir": str(user_data_dir),
+                            "hasProxy": has_proxy,
+                            "loggedIn": False,
+                            "needsLogin": True,
+                            "loginRequiredForLive": True,
+                            "loginCommand": "python scripts/social-uploader/local_social_agent.py --login-all",
+                            "targetUrl": target_url,
+                            "steps": steps,
+                        },
+                    }
+                return {
+                    "ok": False,
+                    "dryRun": False,
+                    "needsLogin": True,
+                    "error": (
+                        f"Sessão caída/deslogada para @{account_id} ({account_label}) em {platform.upper()}. "
+                        f"Conta marcada como 'precisa de login'. Execute: "
+                        f"python scripts/social-uploader/local_social_agent.py --login-all"
+                    ),
+                }
+
+            update_profile_auth_status(
+                account_id=account_id,
+                platform=platform,
+                logged_in=True,
+                needs_login=False,
+                reason=None,
+                config_path=config_path,
+                in_memory_profile=profile,
+            )
+
+            flow_res = _interact_browser_flow(
+                page=page,
+                platform=platform,
+                action=action,
+                payload=payload,
+                video_file=video_file,
+                dry_run=dry_run,
+                steps=steps,
+            )
+            context.close()
+
+            return {
+                "ok": bool(flow_res.get("ok")),
+                "dryRun": dry_run,
+                "needsLogin": False,
+                "publishedUrl": flow_res.get("publishedUrl"),
+                "error": flow_res.get("error"),
+                "result": {
+                    "ok": bool(flow_res.get("ok")),
+                    "dryRun": dry_run,
+                    "mode": "persistent_browser_profile",
+                    "platform": platform,
+                    "action": action,
+                    "accountId": account_id,
+                    "accountLabel": account_label,
+                    "userDataDir": str(user_data_dir),
+                    "hasProxy": has_proxy,
+                    "loggedIn": True,
+                    "needsLogin": False,
+                    "ready": flow_res.get("ready"),
+                    "publishedUrl": flow_res.get("publishedUrl"),
+                    "steps": steps,
+                },
+            }
+    except Exception as err:
+        return {
+            "ok": False,
+            "dryRun": dry_run,
+            "error": f"Erro no navegador do perfil '{account_id}': {err}",
+            "result": {
+                "ok": False,
+                "dryRun": dry_run,
+                "accountId": account_id,
+                "accountLabel": account_label,
+                "userDataDir": str(user_data_dir),
+                "hasProxy": has_proxy,
+                "steps": steps,
+            },
+        }
+    finally:
+        if video_file and video_file.parent == TEMP_MEDIA_DIR and video_file.exists():
+            try:
+                video_file.unlink()
+            except Exception:
+                pass
+
+
+def execute_connect_job(
+    job: Dict[str, Any],
+    profile: Dict[str, Any],
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    timeout_sec: int = 600,
+) -> Dict[str, Any]:
+    """Job 'connect' (botoes Adicionar conta / Reconectar do painel): abre o login da conta no navegador real do PC.
+    CAPTCHA/2FA continuam sendo resolvidos pelo usuario; ao detectar a sessao logada a janela fecha sozinha."""
+    platform = str(job.get("platform") or "").lower()
+    account_id = profile["account_id"] if profile.get("account_id") else sanitize_account_id(job.get("account_id"))
+    outcome = _login_single_profile_target(
+        account_id=account_id,
+        platform=platform,
+        timeout_sec=timeout_sec,
+        config_path=config_path,
+        force=True,
+        skip_immediately=False,
+        dry_run=False,
+        step_index=1,
+        total_steps=1,
+    )
+    status = outcome.get("status")
+    ok = status in ("logged_in_now", "already_logged_in")
+    return {
+        "ok": ok,
+        "result": {"status": status, "needsLogin": not ok},
+        "error": None if ok else "Login nao concluido (tempo esgotado ou janela fechada). Clique em Reconectar para tentar de novo.",
+    }
+
+
+def execute_social_job(
+    job: Dict[str, Any],
+    profile: Dict[str, Any],
+    base_url: str,
+    token: str,
+    dry_run: bool = True,
+    open_browser_in_dry_run: bool = True,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+) -> Dict[str, Any]:
+    platform = str(job.get("platform") or "").lower()
+    action = str(job.get("action") or "publish").lower()
+
+    # Caso 1: Instagram archive/unarchive -> sessao Android dedicada (instagrapi), sem tocar no Chrome Web
+    if platform == "instagram" and action in ("archive", "unarchive"):
+        return execute_instagram_archive_job(job, profile=profile, dry_run=dry_run, config_path=config_path)
+
+    # Caso 2: Publicacao (IG, TikTok, FB, YouTube) e archive/set_privacy (TikTok, FB, YouTube) via perfil de navegador persistente
+    return execute_browser_job(
+        job=job,
+        profile=profile,
+        base_url=base_url,
+        token=token,
+        dry_run=dry_run,
+        open_browser_in_dry_run=open_browser_in_dry_run,
+        config_path=config_path,
+    )
+
+
+def build_heartbeat_payload(
+    profiles: Dict[str, Dict[str, Any]],
+    dry_run: bool = True,
+) -> Dict[str, Any]:
+    """
+    Constroi o payload do heartbeat com metadados publicos e estado 'needsLogin' (precisa de login)
+    de cada perfil, sem jamais incluir cookies, senhas ou URLs de proxy.
+    """
+    account_ids = list(profiles.keys())
+    union_platforms = sorted({
+        plat
+        for prof in profiles.values()
+        for plat in normalize_platforms(prof.get("platforms"))
+    }) or list(ALL_PLATFORMS)
+
+    needs_login_accounts: List[str] = []
+    profiles_payload: List[Dict[str, Any]] = []
+
+    for acc_id, prof in profiles.items():
+        prof_platforms = normalize_platforms(prof.get("platforms"))
+        needs_login_plats = [
+            plat
+            for plat in prof_platforms
+            if not check_profile_logged_in_fast(prof, plat)
+        ]
+        needs_login = len(needs_login_plats) > 0
+        if needs_login:
+            needs_login_accounts.append(acc_id)
+
+        profiles_payload.append({
+            "id": acc_id,
+            "label": prof.get("label") or acc_id,
+            "platforms": prof_platforms,
+            "hasProxy": bool(prof.get("proxy")),
+            "needsLogin": needs_login,
+            "needsLoginPlatforms": needs_login_plats,
+            "authStatus": "needs_login" if needs_login else "logged_in",
+        })
+
+    return {
+        "executor": "local_agent",
+        "version": AGENT_VERSION,
+        "platforms": union_platforms,
+        "mode": "ensaio" if dry_run else "live",
+        "accounts": account_ids,
+        "needsLoginAccounts": needs_login_accounts,
+        "profiles": profiles_payload,
+    }
 
 
 def run_cycle(
     base_url: str,
     token: str,
-    accounts: List[str],
-    dry_run: bool,
+    profiles: Dict[str, Dict[str, Any]],
+    dry_run: bool = True,
+    open_browser_in_dry_run: bool = True,
+    config_path: Path = DEFAULT_CONFIG_PATH,
 ) -> int:
-    # 1. Heartbeat
+    if not profiles:
+        print("[local-agent] Nenhum perfil local ainda: aguardando contas serem adicionadas no painel do DarkTube.")
+
+    # 1. Heartbeat (envia apenas metadados publicos do perfil, booleano hasProxy e status needsLogin; NUNCA envia proxy ou cookie)
+    hb_body = build_heartbeat_payload(profiles, dry_run=dry_run)
     hb = api_request(
         base_url,
         token,
         "/api/social/agent/heartbeat",
         method="POST",
-        body={
-            "executor": "local_agent",
-            "version": AGENT_VERSION,
-            "platforms": ["instagram"],
-            "mode": "ensaio" if dry_run else "live",
-            "accounts": accounts,
-        },
+        body=hb_body,
     )
     pending = hb.get("pendingCount", 0)
-    print(f"[local-agent] Heartbeat OK | contas={accounts or ['*']} | modo={'ensaio' if dry_run else 'live'} | pendentes={pending}")
+    needs_login_list = hb_body.get("needsLoginAccounts") or []
+    print(
+        f"[local-agent] Heartbeat OK | perfis={hb_body['accounts']} | redes={hb_body['platforms']} "
+        f"| modo={'ENSAIO' if dry_run else 'LIVE'} | pendentes={pending} "
+        f"| precisam_de_login={needs_login_list if needs_login_list else 'nenhum'}"
+    )
+    if needs_login_list:
+        print(
+            f"[local-agent] AVISO: {len(needs_login_list)} conta(s) marcada(s) como 'precisa de login' "
+            f"({', '.join('@' + a for a in needs_login_list)}). "
+            f"Para autenticar sequencialmente: python scripts/social-uploader/local_social_agent.py --login-all"
+        )
 
-    # 2. Buscar job por conta (ou qualquer conta se --accounts estiver vazio)
-    targets: List[Optional[str]] = accounts if accounts else [None]
+    # 2. Buscar e processar jobs SOMENTE das contas para as quais o agente possui perfil local
     processed = 0
-
-    for acc in targets:
+    auth_changed = False
+    for acc_id, prof in profiles.items():
+        prof_platforms = normalize_platforms(prof.get("platforms"))
         qs: Dict[str, str] = {
             "executor": "local_agent",
-            "platforms": "instagram",
+            "platforms": ",".join(prof_platforms),
+            "accountId": acc_id,
             "dryRun": "true" if dry_run else "false",
         }
-        if acc:
-            qs["accountId"] = acc
         resp = api_request(base_url, token, "/api/social/agent/next?" + urllib.parse.urlencode(qs), method="GET")
         job = resp.get("job")
         if not job:
             continue
 
         job_id = job["id"]
-        print(f"[local-agent] Executando job {job_id} ({job.get('platform')}/{job.get('action')} @ {job.get('account_id')})...")
-        outcome = execute_instagram_archive_job(job, dry_run=dry_run)
+        job_acc = sanitize_account_id(str(job.get("account_id") or acc_id))
+        if job_acc != acc_id:
+            print(f"[local-agent] Ignorando job {job_id}: conta '{job_acc}' nao pertence ao perfil '{acc_id}'.")
+            continue
+
+        job_label = job.get("account_label") or (job.get("payload") or {}).get("accountLabel") or prof.get("label") or acc_id
+        print(
+            f"[local-agent] Executando job {job_id} ({job.get('platform')}/{job.get('action')} "
+            f"@ {acc_id} [{job_label}]) em modo {'ENSAIO' if dry_run else 'LIVE'}..."
+        )
+        is_connect = str(job.get("action") or "").lower() == "connect"
+        if is_connect:
+            outcome = execute_connect_job(job=job, profile=prof, config_path=config_path)
+            auth_changed = True
+        else:
+            outcome = execute_social_job(
+                job=job,
+                profile=prof,
+                base_url=base_url,
+                token=token,
+                dry_run=dry_run,
+                open_browser_in_dry_run=open_browser_in_dry_run,
+                config_path=config_path,
+            )
+        if outcome.get("needsLogin") or (isinstance(outcome.get("result"), dict) and outcome["result"].get("needsLogin")):
+            auth_changed = True
 
         api_request(
             base_url,
@@ -174,19 +2337,43 @@ def run_cycle(
             body={
                 "jobId": job_id,
                 "status": "completed" if outcome.get("ok") else "failed",
+                "publishedUrl": outcome.get("publishedUrl"),
                 "result": outcome.get("result"),
                 "error": outcome.get("error"),
-                "dryRun": dry_run,
+                "dryRun": False if is_connect else dry_run,
             },
         )
-        print(f"[local-agent] Job {job_id} finalizado: ok={outcome.get('ok')} dryRun={dry_run}")
+        print(
+            f"[local-agent] Job {job_id} (@{acc_id}) finalizado: "
+            f"ok={outcome.get('ok')} dryRun={False if is_connect else dry_run} precisaLogin={bool(outcome.get('needsLogin'))}"
+        )
         processed += 1
+
+    # 3. Se alguma sessao caiu durante o ciclo, atualiza o heartbeat imediatamente para refletir no painel
+    if auth_changed:
+        try:
+            updated_hb = build_heartbeat_payload(profiles, dry_run=dry_run)
+            api_request(
+                base_url,
+                token,
+                "/api/social/agent/heartbeat",
+                method="POST",
+                body=updated_hb,
+            )
+            print(
+                f"[local-agent] Heartbeat atualizado com alerta de sessão caída: "
+                f"precisam_de_login={updated_hb.get('needsLoginAccounts')}"
+            )
+        except Exception as hb_err:
+            print(f"[local-agent] Aviso ao atualizar heartbeat pós-detecção de sessão: {hb_err}", file=sys.stderr)
 
     return processed
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Agente Local Residencial do DarkTube (arquivamento de Reels Instagram sem proxy)")
+    parser = argparse.ArgumentParser(
+        description="Agente Local Residencial Multi-Contas & Multi-Redes do DarkTube (Modelo gflow)"
+    )
     parser.add_argument(
         "--base-url",
         default=os.getenv("DARKTUBE_BASE_URL", "https://darktube.fjt-solutions.com"),
@@ -198,26 +2385,297 @@ def main() -> int:
         help="Nome da variavel de ambiente contendo o JWT do DarkTube (nunca impresso)",
     )
     parser.add_argument(
+        "--config-file",
+        default=os.getenv("DARKTUBE_LOCAL_AGENT_CONFIG", str(DEFAULT_CONFIG_PATH)),
+        help="Arquivo local (fora do git) com perfis e proxies por conta",
+    )
+
+    # Comandos de gerenciamento de perfis locais (modelo gflow)
+    parser.add_argument("--list-profiles", action="store_true", help="Lista os perfis locais configurados (sem exibir proxies)")
+    parser.add_argument("--sync-accounts", action="store_true", help="Busca as contas conectadas no DarkTube (/api/social/agent/accounts) e cria os perfis que faltam em local_agent_profiles.json")
+    parser.add_argument("--sync", action="store_true", help="Sincroniza as contas do DarkTube antes de rodar --login-all")
+    parser.add_argument("--only-residential", action="store_true", help="No --sync-accounts / --sync, cria apenas perfis de contas com modo Residencial (ignora contas exclusivas do modo VPS)")
+    parser.add_argument(
+        "--mock-accounts-json",
+        default=os.getenv("DARKTUBE_MOCK_ACCOUNTS_JSON", ""),
+        help="Arquivo JSON ou string JSON simulando a resposta de /api/social/agent/accounts (para testes em --dry-run sem rede real)",
+    )
+    parser.add_argument("--add-profile", default="", metavar="ACCOUNT_ID", help="Cria ou atualiza um perfil local de conta")
+    parser.add_argument("--remove-profile", default="", metavar="ACCOUNT_ID", help="Remove um perfil do arquivo de configuracao local")
+    parser.add_argument("--set-proxy", default="", metavar="ACCOUNT_ID", help="Define ou atualiza o proxy local de uma conta")
+    parser.add_argument("--clear-proxy", default="", metavar="ACCOUNT_ID", help="Remove o proxy de uma conta (volta a usar IP residencial direto)")
+    parser.add_argument("--login", "--open-profile", dest="login_profile", default="", metavar="ACCOUNT_ID", help="Abre o navegador real no perfil persistente da conta para login manual unico")
+    parser.add_argument("--install", action="store_true", help="Windows: registra o inicio automatico do agente e o protocolo darktube:// (botao 'Abrir no agente' do painel)")
+    parser.add_argument("--uninstall", action="store_true", help="Windows: remove o inicio automatico e o protocolo darktube://")
+    parser.add_argument("--handle-url", default="", metavar="URL", help="Uso interno do protocolo darktube://parear?code=...&base=...")
+    parser.add_argument("--log-file", default="", help="Grava a saida do agente neste arquivo (usado no inicio automatico sem janela)")
+    parser.add_argument("--no-auto-sync", action="store_true", help="No worker, nao importa sozinho as contas novas do painel (so usa os perfis ja cadastrados)")
+    parser.add_argument("--setup", action="store_true", help="Configuracao guiada: pareia com o DarkTube (codigo do painel), sincroniza as contas e abre os logins pendentes em sequencia")
+    parser.add_argument("--pair-code", default="", help="Codigo de pareamento gerado no painel (se omitido, o --setup pergunta)")
+    parser.add_argument("--login-all", action="store_true", help="Percorre os perfis de local_agent_profiles.json e abre o navegador um por vez apenas nas contas que precisam de login")
+    parser.add_argument("--force", action="store_true", help="No --login-all / --login, reabre todas as contas mesmo as que ja estao logadas")
+    parser.add_argument(
+        "--skip",
+        nargs="?",
+        const="__ALL__",
+        default="",
+        metavar="CONTAS",
+        help="No --login-all, pula as contas indicadas (ou todas se passado sem valor). Durante o login, pressione Enter no terminal para pular.",
+    )
+    parser.add_argument("--platform", default="", choices=["", *ALL_PLATFORMS], help="Filtro opcional de rede social para --login-all / --login / --sync-accounts (instagram, tiktok, facebook, youtube)")
+    parser.add_argument("--platforms", default="instagram,tiktok,facebook,youtube", help="Redes habilitadas para o perfil em --add-profile")
+    parser.add_argument("--label", default="", help="Rotulo amigavel da conta para --add-profile")
+    parser.add_argument("--proxy", default="", help="Proxy da conta para --add-profile / --set-proxy (salvo apenas localmente, nunca impresso)")
+    parser.add_argument("--proxy-env", default="", help="Nome de variavel de ambiente de onde ler o proxy para --add-profile / --set-proxy")
+    parser.add_argument("--facebook-page-id", default="", help="ID/nome opcional da pagina do Facebook associada ao perfil")
+    parser.add_argument("--login-timeout", type=int, default=600, help="Tempo maximo em segundos por conta aguardando login manual (padrao: 600 = 10 min)")
+
+    # Execucao do worker da fila
+    parser.add_argument(
         "--accounts",
         default="",
-        help="Contas Instagram separadas por virgula (ex: conta.demo01,outra.conta). Vazio = qualquer conta.",
+        help="Lista de account_id separadas por virgula (ex: tiktok_01,tiktok_02). Vazio = usa todos os perfis cadastrados localmente.",
     )
     parser.add_argument("--interval", type=int, default=15, help="Intervalo de polling em segundos (padrao: 15)")
     parser.add_argument("--once", action="store_true", help="Executa apenas um ciclo e encerra")
-    parser.add_argument("--dry-run", action="store_true", help="Modo ensaio: valida sem arquivar de verdade")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Modo Ensaio (ja e o padrao no worker; no --login-all simula a verificacao sequencial sem abrir rede real)",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        default=False,
+        help="Destrava publicacao real (sem --live o agente roda SEMPRE em modo ENSAIO)",
+    )
+    parser.add_argument(
+        "--no-browser-on-dry-run",
+        action="store_true",
+        default=False,
+        help="No modo Ensaio, valida perfis, proxies e payloads sem abrir janela fisica do navegador",
+    )
 
-    token = os.getenv(args.token_env, "").strip()
+    args = parser.parse_args()
+    if args.log_file or sys.stdout is None:
+        log_target = Path(args.log_file) if args.log_file else AGENT_LOG_PATH
+        log_target.parent.mkdir(parents=True, exist_ok=True)
+        log_stream = open(log_target, "a", encoding="utf-8", buffering=1)
+        sys.stdout = log_stream
+        sys.stderr = log_stream
+    config_path = Path(args.config_file).resolve()
+
+    if args.install or args.uninstall:
+        rc = install_windows_integration(uninstall=bool(args.uninstall))
+        if rc == 0 and args.install and start_worker_detached():
+            print("[local-agent] Agente iniciado em segundo plano.")
+        return rc
+
+    if args.handle_url:
+        try:
+            url_code, url_base = parse_pair_url(args.handle_url)
+        except ValueError as err:
+            print(f"[local-agent] ERRO: {err}", file=sys.stderr)
+            return 1
+        return setup_flow(
+            base_url=url_base,
+            token_env=args.token_env,
+            pair_code=url_code,
+            force=True,
+            config_path=config_path,
+            only_residential=True,
+            login_timeout=args.login_timeout,
+            dry_run=False,
+        )
+    requested_accounts = [sanitize_account_id(a) for a in args.accounts.split(",") if a.strip()]
+    token = resolve_token(args.token_env)
+
+    if args.setup:
+        return setup_flow(
+            base_url=args.base_url,
+            token_env=args.token_env,
+            pair_code=args.pair_code,
+            force=bool(args.force),
+            config_path=config_path,
+            only_residential=bool(args.only_residential),
+            login_timeout=args.login_timeout,
+            dry_run=bool(args.dry_run or args.no_browser_on_dry_run),
+            mock_accounts_json=args.mock_accounts_json,
+        )
+
+    # 1. Operacoes de gerenciamento local de perfis
+    if args.list_profiles:
+        return list_profiles_cli(config_path=config_path)
+
+    raw_proxy = args.proxy.strip()
+    if not raw_proxy and args.proxy_env:
+        raw_proxy = os.getenv(args.proxy_env.strip(), "").strip()
+
+    if args.add_profile:
+        entry = ensure_profile_entry(
+            account_id=args.add_profile,
+            label=args.label or None,
+            platforms=normalize_platforms(args.platforms),
+            proxy=raw_proxy if raw_proxy else None,
+            facebook_page_id=args.facebook_page_id if args.facebook_page_id else None,
+            config_path=config_path,
+            persist=True,
+        )
+        print(json.dumps({
+            "ok": True,
+            "action": "add_profile",
+            "account_id": entry["account_id"],
+            "label": entry["label"],
+            "platforms": entry["platforms"],
+            "user_data_dir": entry["user_data_dir"],
+            "has_proxy": bool(entry.get("proxy")),
+            "proxy_status": "[redacted: configurado]" if entry.get("proxy") else "direto (IP residencial)",
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.set_proxy:
+        if not raw_proxy:
+            print("[local-agent] ERRO: informe --proxy ou --proxy-env para configurar o proxy da conta.", file=sys.stderr)
+            return 1
+        entry = ensure_profile_entry(
+            account_id=args.set_proxy,
+            proxy=raw_proxy,
+            config_path=config_path,
+            persist=True,
+        )
+        print(json.dumps({
+            "ok": True,
+            "action": "set_proxy",
+            "account_id": entry["account_id"],
+            "has_proxy": True,
+            "proxy_status": "[redacted: salvo apenas no arquivo local]",
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.clear_proxy:
+        entry = ensure_profile_entry(
+            account_id=args.clear_proxy,
+            clear_proxy=True,
+            config_path=config_path,
+            persist=True,
+        )
+        print(json.dumps({
+            "ok": True,
+            "action": "clear_proxy",
+            "account_id": entry["account_id"],
+            "has_proxy": False,
+            "proxy_status": "direto (IP residencial)",
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.remove_profile:
+        acc = sanitize_account_id(args.remove_profile)
+        cfg = load_local_config(config_path)
+        removed = bool((cfg.get("profiles") or {}).pop(acc, None))
+        save_local_config(cfg, config_path)
+        print(json.dumps({"ok": True, "action": "remove_profile", "account_id": acc, "removed": removed}, ensure_ascii=False))
+        return 0
+
+    if args.sync_accounts and not args.login_all:
+        try:
+            sync_accounts_from_darktube(
+                base_url=args.base_url,
+                token=token,
+                config_path=config_path,
+                only_residential=bool(args.only_residential),
+                requested_accounts=requested_accounts if requested_accounts else None,
+                platform_filter=args.platform,
+                dry_run=bool(args.dry_run or args.no_browser_on_dry_run),
+                mock_accounts_json=args.mock_accounts_json,
+                print_json_result=True,
+            )
+            return 0
+        except Exception as err:
+            print(f"[local-agent] ERRO em --sync-accounts: {err}", file=sys.stderr)
+            return 1
+
+    if args.login_all:
+        return login_all_profiles(
+            requested_accounts=requested_accounts if requested_accounts else None,
+            platform_filter=args.platform,
+            timeout_sec=args.login_timeout,
+            force=args.force,
+            raw_skip=args.skip,
+            dry_run=bool(args.dry_run or args.no_browser_on_dry_run),
+            config_path=config_path,
+            sync=bool(args.sync or args.sync_accounts),
+            only_residential=bool(args.only_residential),
+            base_url=args.base_url,
+            token=token,
+            mock_accounts_json=args.mock_accounts_json,
+        )
+
+    if args.login_profile:
+        return open_profile_for_login(
+            account_id=args.login_profile,
+            platform=args.platform,
+            timeout_sec=args.login_timeout,
+            config_path=config_path,
+            force=True if not args.dry_run else args.force,
+            dry_run=bool(args.dry_run or args.no_browser_on_dry_run),
+        )
+
+    # 2. Modo Worker: consome a fila do DarkTube (Ensaio por padrao; --live somente se nao houver --dry-run)
+    dry_run = True
+    if args.live and not args.dry_run:
+        dry_run = False
+
+    token = resolve_token(args.token_env)
     if not token:
         print(f"[local-agent] ERRO: variavel de ambiente '{args.token_env}' nao definida.", file=sys.stderr)
         return 1
 
-    accounts = [a.strip().lstrip("@") for a in args.accounts.split(",") if a.strip()]
-    backoff = max(5, args.interval)
+    profiles = get_configured_profiles(requested_accounts if requested_accounts else None, config_path=config_path)
+    if not profiles and args.no_auto_sync:
+        print(
+            "[local-agent] ERRO: nenhum perfil local encontrado. "
+            "Use --add-profile <conta> ou --accounts <conta1,conta2>.",
+            file=sys.stderr,
+        )
+        return 1
 
+    if not args.once and not acquire_single_instance_lock():
+        print("[local-agent] Ja existe um agente rodando neste PC. Saindo.")
+        return 0
+
+    backoff = max(5, args.interval)
+    last_auto_sync = 0.0
     while True:
         try:
-            run_cycle(args.base_url, token, accounts, dry_run=args.dry_run)
+            # Contas adicionadas no painel viram perfis locais sozinhas (sem --sync manual), no maximo 1x por minuto.
+            if not args.no_auto_sync and time.time() - last_auto_sync >= 60:
+                last_auto_sync = time.time()
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        sync_res = sync_accounts_from_darktube(
+                            base_url=args.base_url,
+                            token=token,
+                            config_path=config_path,
+                            only_residential=True,
+                            requested_accounts=requested_accounts if requested_accounts else None,
+                            print_json_result=False,
+                        )
+                    if sync_res.get("criadas"):
+                        print(f"[local-agent] Novas contas do painel: {', '.join(sync_res['criadas'])}")
+                except AuthExpiredError:
+                    raise
+                except Exception as sync_err:
+                    print(f"[local-agent] Aviso no auto-sync de contas: {sync_err}", file=sys.stderr)
+            profiles = get_configured_profiles(requested_accounts if requested_accounts else None, config_path=config_path)
+            run_cycle(
+                base_url=args.base_url,
+                token=token,
+                profiles=profiles,
+                dry_run=dry_run,
+                open_browser_in_dry_run=not args.no_browser_on_dry_run,
+                config_path=config_path,
+            )
             backoff = max(5, args.interval)
         except AuthExpiredError as auth_err:
             print(f"[local-agent] {auth_err}", file=sys.stderr)

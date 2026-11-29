@@ -13,11 +13,24 @@ from uploaders.base import BaseUploader
 from config import SESSIONS_DIR, DEFAULT_USER_AGENT, DEFAULT_CHROMIUM_ARGS
 
 class FacebookUploader(BaseUploader):
-    def __init__(self, cookie_file=None):
+    def __init__(self, cookie_file=None, account_id: str = "default"):
         super().__init__("facebook_reels")
         self.cookie_file = Path(cookie_file) if cookie_file else SESSIONS_DIR / "facebook_cookies.json"
-        self.pages_file = SESSIONS_DIR / "facebook_pages.json"
-        self.profile_dir = SESSIONS_DIR / "profiles" / "facebook"
+        inferred_acc = (account_id or "default").strip() or "default"
+        if inferred_acc == "default" and cookie_file:
+            stem = Path(cookie_file).stem
+            if stem.startswith("facebook_") and stem.endswith("_cookies"):
+                mid = stem[len("facebook_"):-len("_cookies")]
+                if mid:
+                    inferred_acc = mid
+        self.account_id = inferred_acc
+        acc_pages = SESSIONS_DIR / f"facebook_{self.account_id}_pages.json"
+        self.pages_file = acc_pages if (self.account_id != "default" and acc_pages.exists()) else (SESSIONS_DIR / "facebook_pages.json")
+        self.profile_dir = (
+            SESSIONS_DIR / "profiles" / "facebook"
+            if self.account_id == "default"
+            else SESSIONS_DIR / "profiles" / f"facebook_{self.account_id}"
+        )
 
     def upload(
         self, 

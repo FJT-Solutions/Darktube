@@ -4,11 +4,15 @@ import { pool } from '@/lib/db-client';
 import { logger } from '@/lib/logger';
 import { getPythonCommand, safeSpawn } from '@/lib/python-runtime';
 import { getUserApiKey } from '@/lib/database';
-import { restoreAccountCookiesToDisk, getSocialAccounts } from './social-accounts';
+import { restoreAccountCookiesToDisk, getSocialAccounts, findSocialAccountLabel, type SocialAccount } from './social-accounts';
 import {
   ALLOWED_SOCIAL_PLATFORMS,
   enqueueSocialJob,
+  getUserAccountPublishModes,
   getUserSocialPublishMode,
+  sanitizeAccountId,
+  type AccountPublishModesMap,
+  type SocialExecutor,
   type SocialPlatform,
   type SocialPublishMode,
 } from './social-agent-queue';
@@ -50,10 +54,50 @@ export interface DispatchOptions {
   targetAccounts?: string[];
   facebookPageId?: string;
   accountMap?: Record<string, any>;
+  accountPublishModes?: AccountPublishModesMap;
   caption?: string;
   hashtags?: string[];
   title?: string;
   publishMode?: SocialPublishMode;
+}
+
+/**
+ * Resolve de forma idêntica para os modos Residencial (Agente Local / Extensão) e VPS
+ * a lista de account_ids alvo de uma plataforma a partir do accountMap da UI/agendador.
+ */
+export function resolvePlatformTargetAccounts(
+  platform: string,
+  accountMap: Record<string, any> | undefined,
+  allRegisteredAccounts: SocialAccount[],
+): string[] {
+  const cleanPlat = String(platform || '').toLowerCase().trim();
+  const platAccounts = allRegisteredAccounts.filter((a) => a.platform === cleanPlat && a.connected);
+  const mapped = accountMap ? accountMap[cleanPlat] : undefined;
+
+  if (Array.isArray(mapped) && mapped.length > 0) {
+    if (mapped.includes('all')) {
+      return platAccounts.length > 0
+        ? Array.from(new Set(platAccounts.map((a) => sanitizeAccountId(a.id))))
+        : ['default'];
+    }
+    const list = Array.from(new Set(mapped.map((id) => sanitizeAccountId(String(id))).filter(Boolean)));
+    return list.length > 0 ? list : ['default'];
+  }
+
+  if (typeof mapped === 'string' && mapped.trim() !== '') {
+    if (mapped.trim() === 'all') {
+      return platAccounts.length > 0
+        ? Array.from(new Set(platAccounts.map((a) => sanitizeAccountId(a.id))))
+        : ['default'];
+    }
+    return [sanitizeAccountId(mapped.trim())];
+  }
+
+  if (platAccounts.length > 0) {
+    return Array.from(new Set(platAccounts.map((a) => sanitizeAccountId(a.id))));
+  }
+
+  return ['default'];
 }
 
 export async function triggerSocialDispatcher(options: DispatchOptions): Promise<{ success: boolean; error?: string }> {
@@ -106,7 +150,7 @@ export async function triggerSocialDispatcher(options: DispatchOptions): Promise
     : '';
   const fullCaption = `${caption} ${hashtagsFormatted}`.trim();
 
-  // 3b. Roteamento para Extensão Residencial (IP do usuário, sem coligação com a VPS)
+  // 3b. Roteamento unificado multi-contas: Residencial (Agente Local / Extensão) x Servidor VPS por conta
   let resolvedUserId = post.user_id || '';
   if (!resolvedUserId) {
     try {
@@ -115,63 +159,115 @@ export async function triggerSocialDispatcher(options: DispatchOptions): Promise
     } catch (_) {}
   }
 
-  const requestedMode = options.publishMode || remodelData?.publish_mode;
-  const effectivePublishMode: SocialPublishMode =
-    requestedMode === 'extension' || requestedMode === 'vps'
-      ? requestedMode
-      : (resolvedUserId ? await getUserSocialPublishMode(resolvedUserId) : 'vps');
+  const facebookPageId = options.facebookPageId || remodelData?.facebook_page_id || remodelData?.facebookPageId;
+  const rawAccountMap =
+    options.accountMap ||
+    remodelData?.selected_accounts_by_platform ||
+    remodelData?.selectedAccountsByPlatform ||
+    {};
 
-  if (effectivePublishMode === 'extension' && resolvedUserId) {
-    const extPlatforms = targetAccounts.filter((p) =>
-      ALLOWED_SOCIAL_PLATFORMS.includes(String(p).toLowerCase() as SocialPlatform),
-    );
-    const remainingVpsPlatforms = targetAccounts.filter(
-      (p) => !ALLOWED_SOCIAL_PLATFORMS.includes(String(p).toLowerCase() as SocialPlatform),
-    );
+  const [allRegisteredAccounts, storedAccountModes, globalPublishMode] = await Promise.all([
+    getSocialAccounts(resolvedUserId || undefined).catch(() => [] as SocialAccount[]),
+    resolvedUserId ? getUserAccountPublishModes(resolvedUserId).catch(() => ({} as AccountPublishModesMap)) : Promise.resolve({} as AccountPublishModesMap),
+    resolvedUserId ? getUserSocialPublishMode(resolvedUserId).catch(() => 'vps' as SocialPublishMode) : Promise.resolve('vps' as SocialPublishMode),
+  ]);
 
-    if (extPlatforms.length > 0) {
-      const accountMapForExt = options.accountMap || remodelData?.selected_accounts_by_platform || remodelData?.selectedAccountsByPlatform || {};
-      for (const platRaw of extPlatforms) {
-        const plat = String(platRaw).toLowerCase() as SocialPlatform;
-        const mapped = accountMapForExt[plat];
-        const accList = Array.isArray(mapped)
-          ? mapped.filter(Boolean)
-          : (typeof mapped === 'string' && mapped && mapped !== 'all' ? [mapped] : ['default']);
+  const requestedGlobalMode = options.publishMode || remodelData?.publish_mode;
+  const fallbackGlobalMode: SocialPublishMode =
+    requestedGlobalMode === 'extension' || requestedGlobalMode === 'vps'
+      ? requestedGlobalMode
+      : globalPublishMode;
 
-        for (const accId of accList) {
-          await enqueueSocialJob(resolvedUserId, {
-            platform: plat,
-            action: 'publish',
-            executor: 'extension',
-            accountId: String(accId),
-            postId: post.id,
-            videoUrl,
-            caption: fullCaption,
-            title: post.title || options.title || 'Dark Clip',
-            description: fullCaption,
-          });
+  const mergedAccountModes: AccountPublishModesMap = {
+    ...storedAccountModes,
+    ...(remodelData?.account_publish_modes && typeof remodelData.account_publish_modes === 'object' ? remodelData.account_publish_modes : {}),
+    ...(options.accountPublishModes || {}),
+  };
+
+  const vpsAccountMap: Record<string, string[]> = {};
+  const enqueuedResidentialTargets: string[] = [];
+
+  for (const platRaw of targetAccounts) {
+    const plat = String(platRaw || '').toLowerCase().trim();
+    if (!plat) continue;
+
+    const targetAccIds = resolvePlatformTargetAccounts(plat, rawAccountMap, allRegisteredAccounts);
+    const isAgentSupportedPlat = ALLOWED_SOCIAL_PLATFORMS.includes(plat as SocialPlatform);
+
+    for (const accId of targetAccIds) {
+      const accObj = allRegisteredAccounts.find(
+        (a) => a.platform === plat && sanitizeAccountId(a.id) === accId,
+      );
+      const accLabel =
+        accObj?.name ||
+        (accObj?.username ? `@${accObj.username.replace(/^@+/, '')}` : undefined) ||
+        findSocialAccountLabel(allRegisteredAccounts, plat, accId);
+
+      // Precedência: override explícito da chamada -> modo configurado por conta (plat:accId ou accId) -> modo no registro da conta -> modo global
+      const perAccMode =
+        mergedAccountModes[`${plat}:${accId}`] ||
+        mergedAccountModes[accId] ||
+        accObj?.publishMode;
+
+      const effectiveAccountMode: SocialPublishMode =
+        !isAgentSupportedPlat || !resolvedUserId
+          ? 'vps'
+          : requestedGlobalMode === 'extension' || requestedGlobalMode === 'vps'
+          ? (perAccMode || requestedGlobalMode)
+          : (perAccMode || fallbackGlobalMode);
+
+      if (effectiveAccountMode === 'extension' && resolvedUserId && isAgentSupportedPlat) {
+        const preferredExecutor: SocialExecutor =
+          accId !== 'default' || accObj?.localProfile || accObj?.extra?.localProfile
+            ? 'local_agent'
+            : 'extension';
+
+        await enqueueSocialJob(resolvedUserId, {
+          platform: plat as SocialPlatform,
+          action: 'publish',
+          executor: preferredExecutor,
+          accountId: accId,
+          accountLabel: accLabel,
+          postId: post.id,
+          videoUrl,
+          caption: fullCaption,
+          title: post.title || options.title || 'Dark Clip',
+          description: fullCaption,
+          extra: {
+            ...(facebookPageId && plat === 'facebook' ? { facebookPageId } : {}),
+            ...(accLabel ? { accountLabel: accLabel } : {}),
+          },
+        });
+        enqueuedResidentialTargets.push(`${plat}@${accId}${accLabel ? ` (${accLabel})` : ''}`);
+      } else {
+        if (!vpsAccountMap[plat]) vpsAccountMap[plat] = [];
+        if (!vpsAccountMap[plat].includes(accId)) {
+          vpsAccountMap[plat].push(accId);
         }
       }
-
-      logger.info(`[Social Dispatcher] Post ${post.id} enfileirado na Extensão Residencial para: ${extPlatforms.join(', ')}`, {
-        context: 'Scheduler',
-      });
-
-      if (remainingVpsPlatforms.length === 0) {
-        await pool.query(
-          `UPDATE public.dark_clips_posts SET status = 'publishing', rendered_video_url = COALESCE($1, rendered_video_url), error_message = NULL WHERE id = $2`,
-          [videoUrl, post.id],
-        ).catch(() => {});
-        activePostDispatches.delete(post.id);
-        return { success: true };
-      }
-
-      targetAccounts = remainingVpsPlatforms;
     }
   }
 
-  // 4. Resolve Facebook Page ID
-  const facebookPageId = options.facebookPageId || remodelData?.facebook_page_id || remodelData?.facebookPageId;
+  if (enqueuedResidentialTargets.length > 0) {
+    logger.info(
+      `[Social Dispatcher] Post ${post.id} enfileirado no Agente Social Residencial para: ${enqueuedResidentialTargets.join(', ')}`,
+      { context: 'Scheduler' },
+    );
+  }
+
+  const remainingVpsPlatforms = Object.keys(vpsAccountMap);
+  if (remainingVpsPlatforms.length === 0) {
+    await pool
+      .query(
+        `UPDATE public.dark_clips_posts SET status = 'publishing', rendered_video_url = COALESCE($1, rendered_video_url), error_message = NULL WHERE id = $2`,
+        [videoUrl, post.id],
+      )
+      .catch(() => {});
+    activePostDispatches.delete(post.id);
+    return { success: true };
+  }
+
+  targetAccounts = remainingVpsPlatforms;
 
   // 5. Resolve local video file or accessible URL
   let videoArg = videoUrl;
@@ -271,22 +367,13 @@ export async function triggerSocialDispatcher(options: DispatchOptions): Promise
     if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
     const outLog = fs.openSync(logFile, 'a');
 
-    // Resolve mapeamento de multi-contas
-    const accountMap = options.accountMap || remodelData?.selected_accounts_by_platform || remodelData?.selectedAccountsByPlatform || {};
-    if (post.user_id && accountMap && Object.keys(accountMap).length > 0) {
-      const allRegisteredAccounts = await getSocialAccounts(post.user_id);
-      for (const [plat, accTarget] of Object.entries(accountMap)) {
-        if (accTarget === 'all') {
-          const platAccs = allRegisteredAccounts.filter((a) => a.platform === plat && a.connected);
-          for (const acc of platAccs) {
-            await restoreAccountCookiesToDisk(post.user_id, plat, acc.id);
-          }
-        } else {
-          const accList = Array.isArray(accTarget) ? accTarget : [accTarget];
-          for (const aId of accList) {
-            if (typeof aId === 'string' && aId) {
-              await restoreAccountCookiesToDisk(post.user_id, plat, aId);
-            }
+    // Resolve mapeamento de multi-contas das contas que saem via VPS
+    const accountMap = vpsAccountMap;
+    if (resolvedUserId && Object.keys(accountMap).length > 0) {
+      for (const [plat, accList] of Object.entries(accountMap)) {
+        for (const aId of accList) {
+          if (typeof aId === 'string' && aId) {
+            await restoreAccountCookiesToDisk(resolvedUserId, plat, aId);
           }
         }
       }

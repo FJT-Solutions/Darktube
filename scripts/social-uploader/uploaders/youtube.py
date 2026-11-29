@@ -16,10 +16,19 @@ from config import (
 )
 
 class YouTubeUploader(BaseUploader):
-    def __init__(self, cookie_file=None):
+    def __init__(self, cookie_file=None, account_id: str = "default"):
         super().__init__("youtube_shorts")
-        self.credentials_file = Path(YOUTUBE_CREDENTIALS_FILE)
         self.cookie_file = Path(cookie_file) if cookie_file else SESSIONS_DIR / "youtube_cookies.json"
+        inferred_acc = (account_id or "default").strip() or "default"
+        if inferred_acc == "default" and cookie_file:
+            stem = Path(cookie_file).stem
+            if stem.startswith("youtube_") and stem.endswith("_cookies"):
+                mid = stem[len("youtube_"):-len("_cookies")]
+                if mid:
+                    inferred_acc = mid
+        self.account_id = inferred_acc
+        acc_creds = SESSIONS_DIR / f"youtube_{self.account_id}_credentials.json"
+        self.credentials_file = acc_creds if (self.account_id != "default" and acc_creds.exists()) else Path(YOUTUBE_CREDENTIALS_FILE)
 
     def upload(
         self, 

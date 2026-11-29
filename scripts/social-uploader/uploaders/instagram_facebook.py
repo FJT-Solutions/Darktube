@@ -10,10 +10,22 @@ from uploaders.base import BaseUploader
 from config import SESSIONS_DIR
 
 class InstagramFacebookUploader(BaseUploader):
-    def __init__(self, cookie_file=None):
+    def __init__(self, cookie_file=None, account_id: str = "default"):
         super().__init__("instagram_facebook")
-        self.session_file = SESSIONS_DIR / "instagram_session.json"
         self.cookie_file = Path(cookie_file) if cookie_file else SESSIONS_DIR / "instagram_cookies.json"
+        inferred_acc = (account_id or "default").strip() or "default"
+        if inferred_acc == "default" and cookie_file:
+            stem = Path(cookie_file).stem
+            if stem.startswith("instagram_") and stem.endswith("_cookies"):
+                mid = stem[len("instagram_"):-len("_cookies")]
+                if mid:
+                    inferred_acc = mid
+        self.account_id = inferred_acc
+        self.session_file = (
+            SESSIONS_DIR / "instagram_session.json"
+            if self.account_id == "default"
+            else SESSIONS_DIR / f"instagram_{self.account_id}_session.json"
+        )
 
     def upload(
         self, 

@@ -216,6 +216,22 @@ def main():
     code = extract_shortcode(args.url or args.shortcode or "")
     pk = str(args.media_id).split("_")[0] if args.media_id else (shortcode_to_pk(code) if code else None)
 
+    sess_candidate = android_session_path(args.account)
+    if args.dry_run and args.action in ("archive", "unarchive") and not sess_candidate.exists() and not args.username and not args.vault_key:
+        print(json.dumps({
+            "ok": True,
+            "mode": "instagrapi_android",
+            "dry_run": True,
+            "action": args.action,
+            "account": sanitize_account_id(args.account),
+            "media_pk": pk or "latest_simulated",
+            "shortcode": code or "latest",
+            "session_ready": False,
+            "has_proxy": bool(args.proxy),
+            "note": f"Ensaio OK para @{sanitize_account_id(args.account)} (sessao Android '{sess_candidate.name}' sera exigida no modo Live).",
+        }, ensure_ascii=False, indent=2))
+        return
+
     cl, sess_file = build_android_client(
         args.account,
         args.proxy or None,

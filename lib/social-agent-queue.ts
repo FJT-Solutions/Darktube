@@ -1,8 +1,11 @@
 import { pool } from '@/lib/db-client';
 import { getUserApiKey, upsertUserApiKey } from '@/lib/database';
+import { findSocialAccountLabel, getSocialAccounts } from '@/lib/social-accounts';
 
 export type SocialPublishMode = 'extension' | 'vps';
 export const SOCIAL_PUBLISH_MODE_KEY = 'social_publish_mode';
+export const SOCIAL_ACCOUNT_PUBLISH_MODES_KEY = 'social_account_publish_modes';
+export type AccountPublishModesMap = Record<string, SocialPublishMode>;
 
 export async function getUserSocialPublishMode(userId: string): Promise<SocialPublishMode> {
   try {
@@ -19,16 +22,89 @@ export async function setUserSocialPublishMode(userId: string, mode: SocialPubli
   return normalized;
 }
 
+export async function getUserAccountPublishModes(userId: string): Promise<AccountPublishModesMap> {
+  try {
+    const raw = await getUserApiKey(userId, SOCIAL_ACCOUNT_PUBLISH_MODES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: AccountPublishModesMap = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v === 'extension' || v === 'vps') {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export async function setUserAccountPublishModes(
+  userId: string,
+  modes: Record<string, SocialPublishMode | 'default' | null | undefined>,
+): Promise<AccountPublishModesMap> {
+  const current = await getUserAccountPublishModes(userId);
+  const next: AccountPublishModesMap = { ...current };
+  for (const [rawKey, val] of Object.entries(modes || {})) {
+    const key = String(rawKey || '').trim();
+    if (!key) continue;
+    if (val === 'extension' || val === 'vps') {
+      next[key] = val;
+    } else if (val === 'default' || val === null) {
+      delete next[key];
+    }
+  }
+  await upsertUserApiKey(userId, SOCIAL_ACCOUNT_PUBLISH_MODES_KEY, JSON.stringify(next));
+  return next;
+}
+
+export async function setSingleAccountPublishMode(
+  userId: string,
+  platform: string,
+  accountId: string,
+  mode: SocialPublishMode | 'default',
+): Promise<AccountPublishModesMap> {
+  const cleanPlat = String(platform || '').toLowerCase().trim();
+  const cleanAcc = sanitizeAccountId(accountId);
+  const key = cleanPlat ? `${cleanPlat}:${cleanAcc}` : cleanAcc;
+  return setUserAccountPublishModes(userId, { [key]: mode });
+}
+
+export async function resolveAccountPublishMode(
+  userId: string,
+  platform: string,
+  accountId: string,
+  opts?: {
+    globalMode?: SocialPublishMode;
+    accountModes?: AccountPublishModesMap;
+    accountFallbackMode?: SocialPublishMode;
+  },
+): Promise<SocialPublishMode> {
+  const cleanPlat = String(platform || '').toLowerCase().trim();
+  const cleanAcc = sanitizeAccountId(accountId);
+  const modes = opts?.accountModes ?? (userId ? await getUserAccountPublishModes(userId) : {});
+  const byPlatAcc = modes[`${cleanPlat}:${cleanAcc}`];
+  if (byPlatAcc === 'extension' || byPlatAcc === 'vps') return byPlatAcc;
+  const byAcc = modes[cleanAcc];
+  if (byAcc === 'extension' || byAcc === 'vps') return byAcc;
+  if (opts?.accountFallbackMode === 'extension' || opts?.accountFallbackMode === 'vps') {
+    return opts.accountFallbackMode;
+  }
+  return opts?.globalMode ?? (userId ? await getUserSocialPublishMode(userId) : 'vps');
+}
+
 export type SocialPlatform = 'instagram' | 'tiktok' | 'facebook' | 'youtube';
-export type SocialAction = 'publish' | 'archive' | 'unarchive' | 'set_privacy';
+export type SocialAction = 'publish' | 'archive' | 'unarchive' | 'set_privacy' | 'connect';
 export type SocialExecutor = 'extension' | 'local_agent' | 'vps_proxy';
 export type SocialJobStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
 
 export const ALLOWED_SOCIAL_PLATFORMS: SocialPlatform[] = ['instagram', 'tiktok', 'facebook', 'youtube'];
-export const ALLOWED_SOCIAL_ACTIONS: SocialAction[] = ['publish', 'archive', 'unarchive', 'set_privacy'];
+export const ALLOWED_SOCIAL_ACTIONS: SocialAction[] = ['publish', 'archive', 'unarchive', 'set_privacy', 'connect'];
 export const ALLOWED_SOCIAL_EXECUTORS: SocialExecutor[] = ['extension', 'local_agent', 'vps_proxy'];
 
 export interface SocialJobPayload {
+  accountLabel?: string;
   videoUrl?: string;
   caption?: string;
   title?: string;
@@ -49,6 +125,7 @@ export interface SocialAgentJob {
   action: SocialAction;
   executor: SocialExecutor;
   account_id: string;
+  account_label?: string | null;
   status: SocialJobStatus;
   payload: SocialJobPayload;
   post_id: string | null;
@@ -68,6 +145,7 @@ export interface EnqueueSocialJobInput {
   action: SocialAction;
   executor?: SocialExecutor;
   accountId?: string;
+  accountLabel?: string;
   postId?: string | null;
   scheduledFor?: string | null;
   videoUrl?: string;
@@ -101,6 +179,7 @@ export async function ensureSocialAgentTables(): Promise<void> {
       action TEXT NOT NULL,
       executor TEXT NOT NULL,
       account_id TEXT NOT NULL DEFAULT 'default',
+      account_label TEXT,
       status TEXT NOT NULL DEFAULT 'pending',
       payload JSONB NOT NULL DEFAULT '{}'::jsonb,
       post_id UUID,
@@ -114,6 +193,7 @@ export async function ensureSocialAgentTables(): Promise<void> {
       error_message TEXT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE public.social_agent_jobs ADD COLUMN IF NOT EXISTS account_label TEXT;
     CREATE INDEX IF NOT EXISTS social_agent_jobs_claim_idx
       ON public.social_agent_jobs (user_id, executor, status, scheduled_for, created_at);
     CREATE INDEX IF NOT EXISTS social_agent_jobs_user_recent_idx
@@ -126,6 +206,15 @@ export async function ensureSocialAgentTables(): Promise<void> {
       info JSONB NOT NULL DEFAULT '{}'::jsonb,
       PRIMARY KEY (user_id, executor)
     );
+
+    CREATE TABLE IF NOT EXISTS public.social_agent_pair_codes (
+      code_hash TEXT PRIMARY KEY,
+      user_id UUID NOT NULL,
+      user_snapshot JSONB NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      used_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
   `);
   tablesReady = true;
 }
@@ -136,19 +225,25 @@ export function sanitizeAccountId(raw?: string): string {
 }
 
 /**
- * Decide o executor compatível para (platform, action, hasProxy).
- * Regras empíricas (28/11/2026):
+ * Decide o executor compatível para (platform, action, hasProxy, requestedExecutor, accountId).
+ * Regras empíricas (28-29/11/2026):
  * - Instagram archive/unarchive: NUNCA pela extensão Web (Instagram Web não tem arquivar Reel e derruba sessão).
- *   Usa 'vps_proxy' se houver proxy residencial, senão 'local_agent' (instagrapi Android isolado no PC do usuário).
+ *   Usa 'vps_proxy' se houver proxy residencial na chamada VPS, senão 'local_agent' (instagrapi Android isolado no PC do usuário).
  * - Instagram set_privacy: recusado (não existe no fluxo de Reels).
- * - Publish (IG/TikTok/FB/YouTube) e archive/set_privacy (TikTok/FB/YouTube): 'extension' por padrão.
+ * - Multi-contas (accountId !== 'default'): usa 'local_agent' por padrão (perfil de navegador persistente por conta no PC do usuário),
+ *   pois a extensão Web opera apenas 1 conta por rede no perfil principal do Chrome.
+ * - Conta única ('default'): aceita 'extension' ou 'local_agent'.
  */
 export function resolveExecutor(
   platform: SocialPlatform,
   action: SocialAction,
   hasProxy: boolean,
   requestedExecutor?: SocialExecutor,
+  accountId?: string,
 ): SocialExecutor {
+  // 'connect' = abrir o login da conta no navegador do PC do usuário: só o Agente Local faz isso.
+  if (action === 'connect') return 'local_agent';
+
   if (platform === 'instagram' && action === 'set_privacy') {
     throw new Error('Instagram não suporta set_privacy para Reels. Use action="archive" ou "unarchive".');
   }
@@ -164,10 +259,19 @@ export function resolveExecutor(
 
   if (requestedExecutor && requestedExecutor !== 'extension') {
     if (requestedExecutor === 'vps_proxy' && platform !== 'instagram') {
-      throw new Error(`Executor "${requestedExecutor}" não suportado para ${platform}/${action}. Use "extension".`);
+      throw new Error(`Executor "${requestedExecutor}" não suportado para ${platform}/${action}. Use "local_agent" ou "extension".`);
     }
   }
-  return requestedExecutor || 'extension';
+
+  if (requestedExecutor) {
+    return requestedExecutor;
+  }
+
+  const cleanAcc = sanitizeAccountId(accountId);
+  if (cleanAcc !== 'default') {
+    return 'local_agent';
+  }
+  return 'extension';
 }
 
 export async function enqueueSocialJob(
@@ -183,11 +287,34 @@ export async function enqueueSocialJob(
     throw new Error(`Ação inválida: ${String(input.action)}`);
   }
 
-  const executor = resolveExecutor(input.platform, input.action, Boolean(input.hasProxy), input.executor);
   const accountId = sanitizeAccountId(input.accountId);
+  const executor = resolveExecutor(input.platform, input.action, Boolean(input.hasProxy), input.executor, accountId);
+
+  let accountLabel = input.accountLabel ? String(input.accountLabel).trim() : '';
+  if (!accountLabel && userId) {
+    try {
+      const registered = await getSocialAccounts(userId);
+      accountLabel = findSocialAccountLabel(registered, input.platform, accountId) || '';
+    } catch {
+      // fallback silencioso
+    }
+  }
+
+  // Sanitiza extra para garantir que NUNCA vaze proxy ou cookie no banco
+  let safeExtra: Record<string, unknown> | undefined;
+  if (input.extra && typeof input.extra === 'object') {
+    safeExtra = { ...input.extra };
+    if ('proxy' in safeExtra) {
+      safeExtra.proxy = '[redacted]';
+    }
+    if ('cookies' in safeExtra) {
+      delete safeExtra.cookies;
+    }
+  }
 
   // Nunca gravar URL/credencial de proxy no banco
   const payload: SocialJobPayload = {
+    ...(accountLabel ? { accountLabel } : {}),
     ...(input.videoUrl ? { videoUrl: String(input.videoUrl) } : {}),
     ...(input.caption !== undefined ? { caption: String(input.caption) } : {}),
     ...(input.title !== undefined ? { title: String(input.title) } : {}),
@@ -198,7 +325,7 @@ export async function enqueueSocialJob(
     ...(input.mediaId ? { mediaId: String(input.mediaId) } : {}),
     ...(input.latest ? { latest: true } : {}),
     ...(input.hasProxy ? { proxy: '[redacted]' } : {}),
-    ...(input.extra ? { extra: input.extra } : {}),
+    ...(safeExtra ? { extra: safeExtra } : {}),
   };
 
   const status: SocialJobStatus = input.initialStatus || 'pending';
@@ -217,8 +344,8 @@ export async function enqueueSocialJob(
 
   const { rows } = await pool.query<SocialAgentJob>(
     `INSERT INTO public.social_agent_jobs
-      (user_id, platform, action, executor, account_id, status, payload, post_id, scheduled_for, finished_at, result, error_message)
-     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11::jsonb, $12)
+      (user_id, platform, action, executor, account_id, account_label, status, payload, post_id, scheduled_for, finished_at, result, error_message)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12::jsonb, $13)
      RETURNING *`,
     [
       userId,
@@ -226,6 +353,7 @@ export async function enqueueSocialJob(
       input.action,
       executor,
       accountId,
+      accountLabel || null,
       status,
       JSON.stringify(payload),
       input.postId || null,
@@ -245,6 +373,7 @@ export async function claimNextSocialJob(
     executor: SocialExecutor;
     platforms?: SocialPlatform[];
     accountId?: string | null;
+    accountIds?: string[] | null;
     dryRun?: boolean;
   },
 ): Promise<SocialAgentJob | null> {
@@ -254,6 +383,29 @@ export async function claimNextSocialJob(
     .filter((p): p is SocialPlatform => ALLOWED_SOCIAL_PLATFORMS.includes(p));
   if (platforms.length === 0) return null;
 
+  const rawAccounts: string[] = [];
+  if (Array.isArray(opts.accountIds)) {
+    for (const a of opts.accountIds) {
+      if (a && String(a).trim()) rawAccounts.push(sanitizeAccountId(String(a)));
+    }
+  }
+  if (opts.accountId && String(opts.accountId).trim()) {
+    const cleanSingle = sanitizeAccountId(String(opts.accountId));
+    if (!rawAccounts.includes(cleanSingle)) rawAccounts.push(cleanSingle);
+  }
+
+  // Regra de isolamento por perfil: o Agente Local SÓ pega jobs das contas para as quais tem perfil local.
+  if (opts.executor === 'local_agent' && rawAccounts.length === 0) {
+    return null;
+  }
+
+  // A extensão Web não escolhe conta (opera 1 conta por rede no navegador principal): sem accountId explícito, só pega 'default'.
+  const effectiveAccounts: string[] =
+    rawAccounts.length > 0 ? rawAccounts : opts.executor === 'extension' ? ['default'] : [];
+
+  const allowedExecutors: SocialExecutor[] =
+    opts.executor === 'local_agent' ? ['local_agent', 'extension'] : [opts.executor];
+
   // Watchdog: libera jobs travados em 'running' há mais de 20 min
   await pool.query(
     `UPDATE public.social_agent_jobs
@@ -261,28 +413,28 @@ export async function claimNextSocialJob(
            error_message = CASE WHEN attempts < 3 THEN 'Timeout de execução (reenfileirado)' ELSE 'Excedeu tentativas após timeout' END,
            finished_at = CASE WHEN attempts < 3 THEN NULL ELSE NOW() END
      WHERE user_id = $1
-       AND executor = $2
+       AND executor = ANY($2::text[])
        AND status = 'running'
        AND claimed_at < NOW() - ($3::int * INTERVAL '1 minute')`,
-    [userId, opts.executor, RUNNING_TIMEOUT_MIN],
+    [userId, allowedExecutors, RUNNING_TIMEOUT_MIN],
   );
 
-  const accountFilter = opts.accountId ? sanitizeAccountId(opts.accountId) : null;
   const dryRunClause = opts.dryRun ? 'AND rehearsed_at IS NULL' : '';
 
   const { rows } = await pool.query<SocialAgentJob>(
     `UPDATE public.social_agent_jobs
        SET status = 'running',
+           executor = $2,
            claimed_at = NOW(),
            attempts = attempts + 1
      WHERE id = (
        SELECT id
          FROM public.social_agent_jobs
         WHERE user_id = $1
-          AND executor = $2
+          AND executor = ANY($3::text[])
           AND status = 'pending'
-          AND platform = ANY($3::text[])
-          AND ($4::text IS NULL OR account_id = $4)
+          AND platform = ANY($4::text[])
+          AND (cardinality($5::text[]) = 0 OR account_id = ANY($5::text[]))
           AND scheduled_for <= NOW()
           ${dryRunClause}
         ORDER BY scheduled_for ASC, created_at ASC
@@ -290,7 +442,7 @@ export async function claimNextSocialJob(
         FOR UPDATE SKIP LOCKED
      )
      RETURNING *`,
-    [userId, opts.executor, platforms, accountFilter],
+    [userId, opts.executor, allowedExecutors, platforms, effectiveAccounts],
   );
 
   return rows[0] || null;
@@ -375,6 +527,23 @@ export async function touchSocialAgent(
     [userId, executor, JSON.stringify(info || {})],
   );
 
+  const accounts = Array.isArray(info?.accounts)
+    ? (info.accounts as unknown[]).map((a) => sanitizeAccountId(String(a))).filter(Boolean)
+    : [];
+
+  if (executor === 'local_agent' && accounts.length > 0) {
+    const { rows } = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt
+         FROM public.social_agent_jobs
+        WHERE user_id = $1
+          AND executor IN ('local_agent', 'extension')
+          AND status = 'pending'
+          AND account_id = ANY($2::text[])`,
+      [userId, accounts],
+    );
+    return Number(rows[0]?.cnt || 0);
+  }
+
   const { rows } = await pool.query<{ cnt: string }>(
     `SELECT COUNT(*)::text AS cnt
        FROM public.social_agent_jobs
@@ -422,4 +591,29 @@ export async function getSocialAgentStatus(userId: string) {
     })),
     recentJobs: recentRes.rows,
   };
+}
+
+
+/** Enfileira "abrir login da conta" para o Agente Local, sem duplicar se já houver um aberto para a mesma conta/rede. */
+export async function enqueueConnectJob(
+  userId: string,
+  input: { platform: SocialPlatform; accountId: string; accountLabel?: string },
+): Promise<SocialAgentJob> {
+  await ensureSocialAgentTables();
+  const accountId = sanitizeAccountId(input.accountId);
+  const { rows } = await pool.query<SocialAgentJob>(
+    `SELECT * FROM public.social_agent_jobs
+      WHERE user_id = $1 AND action = 'connect' AND platform = $2 AND account_id = $3
+        AND status IN ('pending', 'running')
+      ORDER BY created_at DESC LIMIT 1`,
+    [userId, input.platform, accountId],
+  );
+  if (rows[0]) return rows[0];
+  return enqueueSocialJob(userId, {
+    platform: input.platform,
+    action: 'connect',
+    executor: 'local_agent',
+    accountId,
+    accountLabel: input.accountLabel,
+  });
 }

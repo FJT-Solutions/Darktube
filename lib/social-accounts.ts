@@ -9,16 +9,20 @@ import { getUserApiKey, upsertUserApiKey } from './database';
 import { logger } from './logger';
 
 export interface SocialAccount {
-  id: string; // e.g. "default", "acc_1740000000_abc"
+  id: string; // e.g. "default", "acc_1740000000_abc", "tiktok_cortes_01"
   platform: 'facebook' | 'instagram' | 'tiktok' | 'youtube' | 'pinterest' | 'kwai' | 'threads' | 'telegram';
   name: string; // Ex: "@cortesmania", "Canal de Curiosidades", "Página Principal"
   username?: string;
   connected: boolean;
   expired?: boolean;
+  needsLogin?: boolean;
   isDefault?: boolean;
   createdAt?: string;
   details?: string;
-  extra?: any; // Ex: facebookPages, channelId, etc.
+  publishMode?: 'extension' | 'vps';
+  localProfile?: boolean;
+  hasProxy?: boolean;
+  extra?: any; // Ex: facebookPages, channelId, localProfile, etc.
 }
 
 const SESSIONS_DIR = path.resolve(process.cwd(), 'scripts/social-uploader/sessions');
@@ -116,12 +120,35 @@ export async function getSocialAccounts(userId?: string): Promise<SocialAccount[
     }
   }
 
-  // Verifica estado de conexão das contas adicionais no disco/banco
+  // Verifica estado de conexão das contas adicionais no disco/banco (e preserva perfis locais do Agente Social)
+  let accountModes: Record<string, 'extension' | 'vps'> = {};
+  if (userId) {
+    try {
+      const rawModes = await getUserApiKey(userId, 'social_account_publish_modes');
+      if (rawModes) {
+        accountModes = JSON.parse(rawModes) || {};
+      }
+    } catch (_) {}
+  }
+
   for (const acc of result) {
+    const modeKey = `${acc.platform}:${acc.id}`;
+    const resolvedMode = accountModes[modeKey] || accountModes[acc.id] || acc.publishMode || acc.extra?.publishMode;
+    if (resolvedMode === 'extension' || resolvedMode === 'vps') {
+      acc.publishMode = resolvedMode;
+    }
+
+    const isLocalProfile = Boolean(acc.localProfile || acc.extra?.localProfile);
+    if (isLocalProfile) {
+      acc.localProfile = true;
+      acc.hasProxy = Boolean(acc.hasProxy ?? acc.extra?.hasProxy);
+      acc.needsLogin = Boolean(acc.needsLogin ?? acc.extra?.needsLogin);
+    }
+
     if (acc.id !== 'default') {
       const accCookieFile = path.join(SESSIONS_DIR, `${acc.platform}_${acc.id}_cookies.json`);
       const accExpiredFile = path.join(SESSIONS_DIR, `${acc.platform}_${acc.id}_expired.json`);
-      let connected = fs.existsSync(accCookieFile);
+      let connected = fs.existsSync(accCookieFile) || isLocalProfile;
       if (!connected && userId) {
         try {
           const dbCookies = await getUserApiKey(userId, `social_session_${acc.platform}_${acc.id}_cookies`);
@@ -129,11 +156,25 @@ export async function getSocialAccounts(userId?: string): Promise<SocialAccount[
         } catch (_) {}
       }
       acc.connected = connected;
-      acc.expired = fs.existsSync(accExpiredFile);
+      acc.expired = fs.existsSync(accExpiredFile) || Boolean(acc.needsLogin);
     }
   }
 
   return result;
+}
+
+export function findSocialAccountLabel(
+  accounts: SocialAccount[],
+  platform: string,
+  accountId: string,
+): string | undefined {
+  const cleanPlat = String(platform || '').toLowerCase();
+  const cleanId = String(accountId || 'default').trim().replace(/^@+/, '');
+  const found = accounts.find(
+    (a) => a.platform === cleanPlat && (a.id === cleanId || a.username === cleanId),
+  );
+  if (!found) return undefined;
+  return found.name || (found.username ? `@${found.username.replace(/^@+/, '')}` : undefined);
 }
 
 /**

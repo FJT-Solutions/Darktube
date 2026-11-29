@@ -35,12 +35,17 @@ export async function GET(request: Request) {
       : ALLOWED_SOCIAL_PLATFORMS;
 
     const accountId = searchParams.get('accountId') || null;
+    const accountsParam = searchParams.get('accounts') || '';
+    const accountIds = accountsParam
+      ? accountsParam.split(',').map((a) => a.trim()).filter(Boolean)
+      : undefined;
     const dryRun = searchParams.get('dryRun') === 'true' || searchParams.get('dryRun') === '1';
 
     const job = await claimNextSocialJob(user.id, {
       executor: executorRaw,
       platforms,
       accountId,
+      accountIds,
       dryRun,
     });
 

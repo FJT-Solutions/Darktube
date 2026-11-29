@@ -62,7 +62,8 @@ def dispatch_uploads(
     video_url: str = None,
     delay_seconds: int = DEFAULT_STAGGER_DELAY_SECONDS,
     facebook_page_id: str = None,
-    account_map: Dict[str, Any] = None
+    account_map: Dict[str, Any] = None,
+    dry_run: bool = False
 ) -> Dict[str, Any]:
     # Se video_path for um arquivo local existente no disco, usa diretamente
     if Path(video_path).is_file():
@@ -147,8 +148,18 @@ def dispatch_uploads(
                     custom_cookie_file = cand
 
             try:
-                if plat == "facebook":
-                    uploader = FacebookUploader(cookie_file=custom_cookie_file)
+                if dry_run:
+                    res = {
+                        "success": True,
+                        "dry_run": True,
+                        "platform": plat,
+                        "account_id": acc_id,
+                        "cookie_file": str(custom_cookie_file.name) if custom_cookie_file else f"{plat}_cookies.json",
+                        "video": video_file.name,
+                        "error": None,
+                    }
+                elif plat == "facebook":
+                    uploader = FacebookUploader(cookie_file=custom_cookie_file, account_id=acc_id)
                     res = uploader.upload(
                         video_path=str(video_file),
                         caption=caption,
@@ -157,13 +168,22 @@ def dispatch_uploads(
                         facebook_page_id=facebook_page_id
                     )
                 elif plat == "instagram":
-                    uploader = InstagramFacebookUploader(cookie_file=custom_cookie_file)
+                    uploader = InstagramFacebookUploader(cookie_file=custom_cookie_file, account_id=acc_id)
                     res = uploader.upload(
                         video_path=str(video_file),
                         caption=caption,
                         title=title,
                         link=link,
                         share_to_facebook=False
+                    )
+                elif plat == "youtube":
+                    uploader = YouTubeUploader(cookie_file=custom_cookie_file, account_id=acc_id)
+                    res = uploader.upload(
+                        video_path=str(video_file),
+                        caption=caption,
+                        title=title,
+                        link=link,
+                        video_url=video_url
                     )
                 else:
                     uploader_cls = UPLOADER_REGISTRY.get(plat)
@@ -296,6 +316,11 @@ def main():
         default="",
         help="ID da postagem no banco DarkTube para atualização automática de status"
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Modo ensaio: valida roteamento multi-contas sem publicar de verdade"
+    )
 
     args = parser.parse_args()
 
@@ -318,15 +343,16 @@ def main():
         link=args.link,
         platforms=platforms_list,
         video_url=args.video_url,
-        delay_seconds=args.delay,
+        delay_seconds=0 if args.dry_run else args.delay,
         facebook_page_id=args.facebook_page_id,
-        account_map=account_map
+        account_map=account_map,
+        dry_run=args.dry_run
     )
 
-    # Se informado post_id e ao menos uma rede teve sucesso, atualiza status no banco
-    if args.post_id and any(r.get("success") for r in results.values()):
+    # Se informado post_id (e nao for dry_run) e ao menos uma rede teve sucesso, atualiza status no banco
+    if args.post_id and not args.dry_run and any(r.get("success") for r in results.values()):
         update_post_status(args.post_id, "published")
-    elif args.post_id and not any(r.get("success") for r in results.values()):
+    elif args.post_id and not args.dry_run and not any(r.get("success") for r in results.values()):
         errors_summary = "; ".join(f"{p}: {r.get('error', 'Falha desconhecida')}" for p, r in results.items())
         update_post_status(args.post_id, "failed", errors_summary)
 

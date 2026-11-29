@@ -175,6 +175,9 @@ export async function POST(req: NextRequest) {
           await triggerSocialDispatcher({
             post: { ...postRow, target_accounts: targets, remodel_data: remodel, rendered_video_url: finalVideoUrl },
             videoUrl: finalVideoUrl,
+            targetAccounts: targets,
+            facebookPageId: remodel.facebook_page_id || remodel.facebookPageId,
+            accountMap: remodel.selected_accounts_by_platform || remodel.selectedAccountsByPlatform,
           });
         }
 

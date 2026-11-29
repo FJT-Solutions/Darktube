@@ -76,3 +76,7 @@ public/threejs-engine/models/*
 
 # Local CC0 SFX catalog index (points to local reference paths) & upload URL cache
 /data/sfx-library/
+
+# Agente social local: sessoes/perfis do navegador, cookies, token e proxies por conta (nunca versionar)
+scripts/social-uploader/sessions/
+scripts/social-uploader/local_agent_profiles*.json

@@ -44,9 +44,12 @@ export async function POST(request: Request) {
       );
     }
 
+    const accountId = body.accountId ? String(body.accountId) : 'default';
+    const accountLabel = body.accountLabel ? String(body.accountLabel) : undefined;
+
     let executor: SocialExecutor;
     try {
-      executor = resolveExecutor(platform, action, Boolean(proxy), requestedExecutor);
+      executor = resolveExecutor(platform, action, Boolean(proxy), requestedExecutor, accountId);
     } catch (err: unknown) {
       return NextResponse.json(
         { success: false, error: err instanceof Error ? err.message : 'Combinação inválida.' },
@@ -57,7 +60,7 @@ export async function POST(request: Request) {
     // Caso especial: Instagram archive/unarchive com proxy residencial na VPS executa imediatamente e registra histórico
     if (executor === 'vps_proxy' && platform === 'instagram' && (action === 'archive' || action === 'unarchive')) {
       const res = await runInstagramArchive(user.id, {
-        accountId: body.accountId ? String(body.accountId) : 'default',
+        accountId,
         action,
         url: body.postUrl || body.url ? String(body.postUrl || body.url) : undefined,
         shortcode: body.shortcode ? String(body.shortcode) : undefined,
@@ -71,7 +74,8 @@ export async function POST(request: Request) {
         platform,
         action,
         executor: 'vps_proxy',
-        accountId: body.accountId ? String(body.accountId) : 'default',
+        accountId,
+        accountLabel,
         postId: body.postId ? String(body.postId) : null,
         postUrl: body.postUrl || body.url ? String(body.postUrl || body.url) : undefined,
         shortcode: body.shortcode ? String(body.shortcode) : undefined,
@@ -93,7 +97,8 @@ export async function POST(request: Request) {
       platform,
       action,
       executor,
-      accountId: body.accountId ? String(body.accountId) : 'default',
+      accountId,
+      accountLabel,
       postId: body.postId ? String(body.postId) : null,
       scheduledFor: body.scheduledFor ? String(body.scheduledFor) : null,
       videoUrl: body.videoUrl ? String(body.videoUrl) : undefined,

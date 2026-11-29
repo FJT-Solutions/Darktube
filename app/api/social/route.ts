@@ -177,6 +177,13 @@ export async function GET() {
 
     const multiAccounts = await getSocialAccounts(user?.id);
 
+    // Garante que qualquer plataforma com conta conectada em multiAccounts (inclusive perfis locais do Agente Social) apareça como conectada
+    for (const acc of multiAccounts) {
+      if (acc.connected && accounts[acc.platform]) {
+        accounts[acc.platform].connected = true;
+      }
+    }
+
     return NextResponse.json({ 
       success: true, 
       accounts, 

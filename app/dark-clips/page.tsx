@@ -781,6 +781,13 @@ export default function DarkClipsPage() {
           conn[k] = !!v.connected;
           exp[k] = !!v.expired;
         }
+        if (Array.isArray(socialData?.multiAccounts)) {
+          for (const ma of socialData.multiAccounts) {
+            if (ma?.platform && ma?.connected) {
+              conn[ma.platform] = true;
+            }
+          }
+        }
         setConnectedPlatforms(conn);
         setExpiredPlatforms(exp);
         setTargetAccounts((prev) => prev.filter((plat) => conn[plat]));
@@ -5347,10 +5354,10 @@ export default function DarkClipsPage() {
                             </div>
                           )}
 
-                          {/* Seletor Multi-Contas para plataformas com mais de 1 conta conectada */}
+                          {/* Seletor Multi-Contas para plataformas conectadas (alinhado entre Residencial e VPS) */}
                           {targetAccounts.map((plat) => {
                             const platAccounts = multiAccounts.filter((a) => a.platform === plat && a.connected);
-                            if (platAccounts.length <= 1) return null;
+                            if (platAccounts.length === 0) return null;
 
                             const platLabelsMap: Record<string, string> = {
                               tiktok: "TikTok",
@@ -5363,7 +5370,8 @@ export default function DarkClipsPage() {
                               telegram: "Telegram",
                             };
                             const platName = platLabelsMap[plat] || plat;
-                            const currentSelection = selectedAccountsByPlatform[plat] || "all";
+                            const defaultVal = platAccounts.length > 1 ? "all" : platAccounts[0].id;
+                            const currentSelection = selectedAccountsByPlatform[plat] || defaultVal;
 
                             return (
                               <div key={`multi-acc-select-${plat}`} className="mt-2.5 p-2.5 rounded-xl border border-primary/30 bg-primary/[0.04] space-y-1.5 animate-in fade-in">
@@ -5372,7 +5380,7 @@ export default function DarkClipsPage() {
                                     👥 Conta de Postagem ({platName}):
                                   </Label>
                                   <span className="text-[10px] text-muted-foreground font-semibold">
-                                    {platAccounts.length} contas conectadas
+                                    {platAccounts.length} {platAccounts.length === 1 ? "conta conectada" : "contas conectadas"}
                                   </span>
                                 </div>
                                 <select
@@ -5380,12 +5388,24 @@ export default function DarkClipsPage() {
                                   onChange={(e) => setSelectedAccountsByPlatform((prev) => ({ ...prev, [plat]: e.target.value }))}
                                   className="w-full h-8 px-2.5 bg-background border border-primary/40 rounded-lg text-xs font-bold text-foreground outline-none focus:ring-2 focus:ring-primary/50 cursor-pointer"
                                 >
-                                  <option value="all">🚀 Publicar em TODAS as contas de {platName} ({platAccounts.length})</option>
-                                  {platAccounts.map((acc) => (
-                                    <option key={acc.id} value={acc.id}>
-                                      {acc.name || acc.accountName || "Conta"} {acc.username ? `(@${acc.username})` : ""}
-                                    </option>
-                                  ))}
+                                  {platAccounts.length > 1 && (
+                                    <option value="all">🚀 Publicar em TODAS as contas de {platName} ({platAccounts.length})</option>
+                                  )}
+                                  {platAccounts.map((acc) => {
+                                    const modeTag =
+                                      acc.publishMode === "extension"
+                                        ? " · [Residencial]"
+                                        : acc.publishMode === "vps"
+                                        ? " · [VPS]"
+                                        : acc.localProfile
+                                        ? " · [Perfil Local]"
+                                        : "";
+                                    return (
+                                      <option key={acc.id} value={acc.id}>
+                                        {acc.name || acc.accountName || "Conta"} (@{acc.id}){modeTag}
+                                      </option>
+                                    );
+                                  })}
                                 </select>
                               </div>
                             );
@@ -6075,6 +6095,35 @@ export default function DarkClipsPage() {
                         </a>
                       </div>
                     )}
+
+                    {/* Seletor Multi-Contas na Fila em Massa */}
+                    {bulkTargetAccounts.map((plat) => {
+                      const platAccounts = multiAccounts.filter((a) => a.platform === plat && a.connected);
+                      if (platAccounts.length === 0) return null;
+                      const defaultVal = platAccounts.length > 1 ? "all" : platAccounts[0].id;
+                      const currentSelection = selectedAccountsByPlatform[plat] || defaultVal;
+                      return (
+                        <div key={`bulk-acc-${plat}`} className="pt-1.5 space-y-1">
+                          <Label className="text-[11px] font-semibold text-primary">
+                            Conta de Destino ({plat.toUpperCase()}):
+                          </Label>
+                          <select
+                            value={currentSelection}
+                            onChange={(e) => setSelectedAccountsByPlatform((prev) => ({ ...prev, [plat]: e.target.value }))}
+                            className="w-full h-8 px-2.5 bg-background border border-primary/40 rounded-lg text-xs font-bold text-foreground outline-none cursor-pointer"
+                          >
+                            {platAccounts.length > 1 && (
+                              <option value="all">Todas as contas de {plat.toUpperCase()} ({platAccounts.length})</option>
+                            )}
+                            {platAccounts.map((acc) => (
+                              <option key={acc.id} value={acc.id}>
+                                {acc.name || acc.id} (@{acc.id})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      );
+                    })}
                   </div>
 
                   {/* Seletor de Página do Facebook se FB estiver marcado */}

@@ -1,12 +1,22 @@
 import { NextResponse } from 'next/server';
 import { getFlowAgentUser } from '@/lib/flow-auth';
-import { ALLOWED_SOCIAL_EXECUTORS, touchSocialAgent, type SocialExecutor } from '@/lib/social-agent-queue';
+import {
+  ALLOWED_SOCIAL_EXECUTORS,
+  ALLOWED_SOCIAL_PLATFORMS,
+  sanitizeAccountId,
+  touchSocialAgent,
+  type SocialExecutor,
+  type SocialPlatform,
+} from '@/lib/social-agent-queue';
+import { getSocialAccounts, saveSocialAccount } from '@/lib/social-accounts';
 
 export const dynamic = 'force-dynamic';
 
 /**
  * POST /api/social/agent/heartbeat
  * Registra presença online da extensão ou do agente local residencial e devolve total pendente.
+ * Quando o agente local envia a lista de perfis configurados, sincroniza os rótulos no registro de multi-contas
+ * (sem jamais receber ou gravar cookies ou URLs de proxy).
  */
 export async function POST(request: Request) {
   try {
@@ -21,11 +31,93 @@ export async function POST(request: Request) {
       return NextResponse.json({ success: false, error: 'Executor inválido.' }, { status: 400 });
     }
 
+    const cleanAccounts = Array.isArray(body.accounts)
+      ? body.accounts.map((a: unknown) => sanitizeAccountId(String(a))).filter(Boolean)
+      : undefined;
+
+    const cleanNeedsLoginAccounts = Array.isArray(body.needsLoginAccounts)
+      ? body.needsLoginAccounts.map((a: unknown) => sanitizeAccountId(String(a))).filter(Boolean)
+      : undefined;
+
+    const cleanProfiles = Array.isArray(body.profiles)
+      ? body.profiles
+          .filter((p: unknown) => p && typeof p === 'object')
+          .map((p: Record<string, unknown>) => {
+            const id = sanitizeAccountId(String(p.id || p.account_id || 'default'));
+            const label = p.label ? String(p.label).trim() : id;
+            const platforms = Array.isArray(p.platforms)
+              ? (p.platforms as unknown[])
+                  .map((pl) => String(pl).toLowerCase())
+                  .filter((pl): pl is SocialPlatform => ALLOWED_SOCIAL_PLATFORMS.includes(pl as SocialPlatform))
+              : ALLOWED_SOCIAL_PLATFORMS;
+            const needsLoginPlatforms = Array.isArray(p.needsLoginPlatforms)
+              ? (p.needsLoginPlatforms as unknown[])
+                  .map((pl) => String(pl).toLowerCase())
+                  .filter((pl): pl is SocialPlatform => ALLOWED_SOCIAL_PLATFORMS.includes(pl as SocialPlatform))
+              : [];
+            const needsLogin =
+              Boolean(p.needsLogin) || p.authStatus === 'needs_login' || needsLoginPlatforms.length > 0;
+            return {
+              id,
+              label,
+              platforms: platforms.length > 0 ? platforms : ALLOWED_SOCIAL_PLATFORMS,
+              hasProxy: Boolean(p.hasProxy),
+              needsLogin,
+              needsLoginPlatforms,
+              authStatus: needsLogin ? 'needs_login' : 'logged_in',
+            };
+          })
+      : undefined;
+
+    if (executor === 'local_agent' && cleanProfiles && cleanProfiles.length > 0) {
+      try {
+        const existing = await getSocialAccounts(user.id);
+        for (const prof of cleanProfiles) {
+          for (const plat of prof.platforms) {
+            const found = existing.find((a) => a.platform === plat && a.id === prof.id);
+            const platNeedsLogin =
+              prof.needsLoginPlatforms.length > 0
+                ? prof.needsLoginPlatforms.includes(plat)
+                : Boolean(prof.needsLogin);
+            if (
+              !found ||
+              !found.connected ||
+              found.hasProxy !== prof.hasProxy ||
+              Boolean(found.needsLogin) !== platNeedsLogin ||
+              Boolean(found.expired) !== platNeedsLogin
+            ) {
+              await saveSocialAccount(user.id, {
+                id: prof.id,
+                platform: plat,
+                name: found?.name || prof.label || `${plat.toUpperCase()} (${prof.id})`,
+                username: found?.username || prof.id,
+                connected: true,
+                expired: platNeedsLogin,
+                needsLogin: platNeedsLogin,
+                localProfile: true,
+                hasProxy: prof.hasProxy,
+                extra: {
+                  ...(found?.extra || {}),
+                  localProfile: true,
+                  hasProxy: prof.hasProxy,
+                  needsLogin: platNeedsLogin,
+                },
+              });
+            }
+          }
+        }
+      } catch {
+        // Não bloqueia o heartbeat caso a sincronização de registro falhe
+      }
+    }
+
     const pendingCount = await touchSocialAgent(user.id, executor, {
       version: body.version ? String(body.version) : undefined,
       platforms: Array.isArray(body.platforms) ? body.platforms : [],
       mode: body.mode === 'live' ? 'live' : 'ensaio',
-      accounts: Array.isArray(body.accounts) ? body.accounts : undefined,
+      accounts: cleanAccounts,
+      needsLoginAccounts: cleanNeedsLoginAccounts,
+      profiles: cleanProfiles,
     });
 
     return NextResponse.json({ success: true, pendingCount });
