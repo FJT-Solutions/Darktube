@@ -754,3 +754,26 @@ document.addEventListener('DOMContentLoaded', () => {
     if (ch.social_status) render(ch.social_status.newValue);
   });
 });
+
+
+// ── Abas do Popup (Social / Flow / Minerar) ──
+document.addEventListener('DOMContentLoaded', () => {
+  const tabs = Array.from(document.querySelectorAll('.popup-tab'));
+  const panes = Array.from(document.querySelectorAll('.popup-tab-pane'));
+  if (!tabs.length || !panes.length) return;
+
+  const activate = (name, save) => {
+    const valid = tabs.some((t) => t.dataset.tab === name) ? name : 'social';
+    tabs.forEach((t) => t.classList.toggle('active', t.dataset.tab === valid));
+    panes.forEach((p) => p.classList.toggle('active', p.dataset.pane === valid));
+    if (save) chrome.storage.local.set({ popup_active_tab: valid });
+  };
+
+  chrome.storage.local.get(['popup_active_tab'], (r) => {
+    activate(r.popup_active_tab || 'social', false);
+  });
+
+  tabs.forEach((btn) => {
+    btn.addEventListener('click', () => activate(btn.dataset.tab, true));
+  });
+});

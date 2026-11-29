@@ -3,7 +3,7 @@
 // direto no navegador do usuário (IP residencial real, sem coligação com a VPS).
 // Por padrão roda em modo ENSAIO (não clica no botão final). Publicar de verdade exige ligar no popup.
 
-const SOCIAL_VERSION = '1.3.37';
+const SOCIAL_VERSION = '1.3.38';
 const SOCIAL_ALARM = 'social-tick';
 const SOCIAL_JOB_TIMEOUT_MS = 10 * 60 * 1000;
 const SOCIAL_MAX_MEDIA_BYTES = 60 * 1024 * 1024;

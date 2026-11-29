@@ -3,7 +3,7 @@
 // Toda a rede passa por aqui (o content script do Flow nao fala com o darktube).
 // Por padrao so faz o ENSAIO (le as opcoes da conta). Gerar de verdade exige ligar no popup.
 
-const FLOW_VERSION = '1.3.37';
+const FLOW_VERSION = '1.3.38';
 const FLOW_BUILD = '2026-11-22-nano-banana-pro-exato'; // confirma que a extensao recarregada e a nova
 const GHOST_LEFT = -10000;
 const GHOST_TOP = -10000;
