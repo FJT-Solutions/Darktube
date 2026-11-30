@@ -116,6 +116,7 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
   const [creatingProfile, setCreatingProfile] = useState(false);
   const [pairing, setPairing] = useState(false);
   const [pairCode, setPairCode] = useState<{ code: string; expiresInMin: number } | null>(null);
+  const [facebookPages, setFacebookPages] = useState<Array<{ id: string; name: string; url?: string }>>([]);
 
   const loadAll = useCallback(async () => {
     try {
@@ -136,6 +137,13 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
         if (Array.isArray(setData.accounts)) {
           setAccounts(setData.accounts);
         }
+      }
+      try {
+        const socialRes = await fetch("/api/social");
+        const socialData = await socialRes.json().catch(() => ({}));
+        if (Array.isArray(socialData?.facebookPages)) setFacebookPages(socialData.facebookPages);
+      } catch {
+        // lista de páginas é opcional
       }
       if (stData?.success) {
         setStatus({
@@ -907,6 +915,26 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                               ? `Logada como ${connectedAs}`
                               : "Conta logada não identificada (clique em Reconectar para ler)"}
                           </p>
+                        )}
+                        {acc.platform === "facebook" && facebookPages.length > 0 && (
+                          <details className="mt-1 group">
+                            <summary className="cursor-pointer text-[10px] text-sky-300 select-none">
+                              Páginas identificadas ({facebookPages.length})
+                            </summary>
+                            <ul className="mt-1 max-h-40 overflow-y-auto space-y-0.5 pr-1">
+                              {facebookPages.map((pg) => (
+                                <li key={pg.id} className="flex items-center justify-between gap-2 text-[10px]">
+                                  <span className="truncate text-foreground/90">{pg.name}</span>
+                                  <span
+                                    className={`font-mono shrink-0 ${/^\d{5,}$/.test(String(pg.id)) ? "text-muted-foreground" : "text-amber-400"}`}
+                                    title={/^\d{5,}$/.test(String(pg.id)) ? "ID numérico" : "Sem ID numérico: não publica em modo real"}
+                                  >
+                                    {/^\d{5,}$/.test(String(pg.id)) ? pg.id : `${pg.id} (sem ID)`}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          </details>
                         )}
                         <div className="flex items-center gap-1.5 mt-1 flex-wrap">
                           {needsLogin && (

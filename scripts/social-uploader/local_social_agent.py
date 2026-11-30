@@ -466,7 +466,21 @@ def detect_account_identity(page: Any, context: Any, platform: str) -> Optional[
             slug = slug_from_url(href or "", r"^/([A-Za-z0-9._]+)/$")
             return "@" + slug if slug else None
 
-        strategies = [("api", ig_api), ("userinfo", ig_userinfo), ("dom", ig_dom)]
+        def ig_avatar_alt() -> Optional[str]:
+            # Sidebar avatar alt text: "Foto do perfil de <user>" / "<user>'s profile picture".
+            if "instagram.com" not in (page.url or ""):
+                page.goto("https://www.instagram.com/", timeout=30000)
+            page.wait_for_timeout(3000)
+            alts = page.evaluate(
+                "() => [...document.querySelectorAll('img[alt]')].map(i => i.alt).filter(a => /perfil de|profile picture/i.test(a))"
+            )
+            for alt in alts or []:
+                m = re.search(r"perfil de\s+([A-Za-z0-9._]+)", alt, re.I) or re.search(r"([A-Za-z0-9._]+)['’]s profile picture", alt, re.I)
+                if m:
+                    return "@" + m.group(1)
+            return None
+
+        strategies = [("api", ig_api), ("userinfo", ig_userinfo), ("dom", ig_dom), ("avatar", ig_avatar_alt)]
     elif platform == "tiktok":
         def tt_state() -> Optional[str]:
             page.goto("https://www.tiktok.com/", timeout=30000)
@@ -495,7 +509,19 @@ def detect_account_identity(page: Any, context: Any, platform: str) -> Optional[
             slug = slug_from_url(href or "", r"/@([A-Za-z0-9._]+)")
             return "@" + slug if slug else None
 
-        strategies = [("state", tt_state), ("profile", tt_profile_redirect), ("nav", tt_nav)]
+        def tt_avatar_link() -> Optional[str]:
+            page.goto("https://www.tiktok.com/", timeout=30000)
+            try:
+                page.wait_for_selector('a[href^="/@"]', timeout=8000)
+            except Exception:
+                pass
+            href = page.evaluate(
+                r"""() => { const a = [...document.querySelectorAll('a[href^="/@"]')].find(x => /perfil|profile/i.test((x.innerText || '') + (x.getAttribute('aria-label') || '') + (x.getAttribute('data-e2e') || ''))); return a ? a.getAttribute('href') : null; }"""
+            )
+            slug = slug_from_url(href or "", r"/@([A-Za-z0-9._]+)")
+            return "@" + slug if slug else None
+
+        strategies = [("state", tt_state), ("profile", tt_profile_redirect), ("nav", tt_nav), ("link", tt_avatar_link)]
     elif platform == "facebook":
         def fb_h1() -> Optional[str]:
             page.goto("https://www.facebook.com/me", timeout=30000)
@@ -531,7 +557,10 @@ def detect_account_identity(page: Any, context: Any, platform: str) -> Optional[
         name = attempt(label, fn)
         if name:
             return name
-    print(f"[local-agent] identidade {platform}: nenhuma estrategia funcionou")
+    try:
+        print(f"[local-agent] identidade {platform}: nenhuma estrategia funcionou (url={(page.url or '')[:80]}, titulo={(page.title() or '')[:40]})")
+    except Exception:
+        print(f"[local-agent] identidade {platform}: nenhuma estrategia funcionou")
     return None
 
 
