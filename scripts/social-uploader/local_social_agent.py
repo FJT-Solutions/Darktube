@@ -386,11 +386,9 @@ def is_logged_in_by_dom(page: Any, platform: str, current_url: str) -> bool:
         if platform == "tiktok":
             if "/login" in url_lower:
                 return False
-            # Logged-out pages also render file inputs and contenteditable boxes, so only logged-in-only markers count.
-            if page.locator('[data-e2e="top-login-button"], #header-login-button').count() > 0:
-                return False
-            loc = page.locator('[data-e2e="profile-icon"], [data-e2e="upload-icon"]')
-            return loc.count() > 0
+            # Logged-out TikTok renders the same icons/inputs as logged-in, so the DOM proves nothing:
+            # only the session cookie (checked in is_logged_in_by_cookies) counts, and the login page is left untouched.
+            return False
         if platform == "facebook":
             if "/login" in url_lower or "checkpoint" in url_lower:
                 return False

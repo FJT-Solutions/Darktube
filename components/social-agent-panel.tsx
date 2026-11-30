@@ -372,11 +372,10 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
   const isAccountNeedingLogin = (platform: string, accountId: string, acc?: RegisteredAccount): boolean => {
     const prof = localAgentProfiles.find((p) => p.id === accountId);
     if (prof) {
-      if (Array.isArray(prof.needsLoginPlatforms) && prof.needsLoginPlatforms.length > 0) {
-        if (prof.needsLoginPlatforms.includes(platform)) return true;
-      } else if (prof.needsLogin || prof.authStatus === "needs_login") {
-        return true;
-      }
+      // The agent reports login per network: when it does (even an empty list), it is the only source of truth,
+      // so one network needing login must not turn the other cards of the same profile red.
+      if (Array.isArray(prof.needsLoginPlatforms)) return prof.needsLoginPlatforms.includes(platform);
+      if (prof.needsLogin || prof.authStatus === "needs_login") return true;
     }
     if (localNeedsLoginIds.has(accountId)) return true;
     if (acc?.needsLogin || acc?.expired) return true;
