@@ -1952,20 +1952,28 @@ def _interact_browser_flow(
 
     if platform == "facebook" and action == "publish":
         wanted_page = str(payload.get("facebookPageId") or "").strip()
+        wanted_name = str(payload.get("facebookPageName") or "").strip()
         if wanted_page:
             if wanted_page.isdigit():
                 steps.append(f"pagina alvo do Facebook: asset_id={wanted_page} (via Meta Business Suite)")
-            elif dry_run:
-                steps.append(
-                    f"AVISO: pagina '{wanted_page}' nao tem ID numerico; em modo real a publicacao seria bloqueada"
-                )
             else:
-                # Never fall back to the account's default Page when a specific one was requested.
-                return {
-                    "ok": False,
-                    "dryRun": False,
-                    "error": f"Pagina '{wanted_page}' sem ID numerico: publicacao bloqueada para nao postar na pagina errada.",
-                }
+                # Same method the extension/cloud uploader used: pick the Page by name in the "Postar em" selector.
+                picked = False
+                for candidate in (wanted_name, wanted_page):
+                    if candidate and not picked:
+                        picked = select_facebook_page_by_name(page, candidate, steps)
+                if not picked:
+                    if dry_run:
+                        steps.append(
+                            f"AVISO: pagina '{wanted_page}' sem ID numerico e nao selecionada pelo nome; em modo real a publicacao seria bloqueada"
+                        )
+                    else:
+                        # Never fall back to the account's default Page when a specific one was requested.
+                        return {
+                            "ok": False,
+                            "dryRun": False,
+                            "error": f"Pagina '{wanted_page}' nao foi selecionada (sem ID numerico e nome nao encontrado no seletor 'Postar em'): publicacao bloqueada para nao postar na pagina errada.",
+                        }
         file_input = page.locator('input[type="file"][accept*="video"], input[type="file"]').first
         if file_input.count() > 0 and video_file and video_file.exists():
             file_input.set_input_files(str(video_file))
@@ -2073,6 +2081,48 @@ def resolve_facebook_numeric_page_id(page: Any, wanted: str) -> Optional[str]:
         if m:
             return m.group(1)
     return None
+
+
+def select_facebook_page_by_name(page: Any, name: str, steps: List[str]) -> bool:
+    """Selects a Page in the Business Suite 'Postar em' selector by visible name; True only if verified."""
+    name = (name or "").strip()
+    if not name or name.startswith("http"):
+        return False
+    try:
+        card = page.locator('text="Postar em"').first
+        if card.count() > 0:
+            try:
+                if name.lower() in card.locator("xpath=..").inner_text().lower():
+                    steps.append(f"pagina '{name}' ja selecionada em 'Postar em'")
+                    return True
+            except Exception:
+                pass
+        btn = page.locator('div[role="combobox"], [aria-label*="Postar em"], [aria-label*="Post as"]').first
+        if btn.count() == 0:
+            steps.append("seletor de pagina 'Postar em' nao encontrado")
+            return False
+        btn.click()
+        page.wait_for_timeout(1500)
+        option = page.locator(f'text="{name}"').first
+        if option.count() == 0:
+            option = page.get_by_text(name, exact=False).first
+        if option.count() == 0:
+            steps.append(f"pagina '{name}' nao aparece na lista do seletor")
+            page.keyboard.press("Escape")
+            return False
+        option.click()
+        page.wait_for_timeout(2000)
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(500)
+        card = page.locator('text="Postar em"').first
+        if card.count() > 0 and name.lower() in card.locator("xpath=..").inner_text().lower():
+            steps.append(f"pagina '{name}' selecionada pelo nome em 'Postar em'")
+            return True
+        steps.append(f"clicou em '{name}' mas nao consegui confirmar a selecao")
+        return False
+    except Exception as e:
+        steps.append(f"falha ao selecionar pagina '{name}' pelo nome: {type(e).__name__}")
+        return False
 
 
 def execute_browser_job(
