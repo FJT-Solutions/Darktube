@@ -46,6 +46,10 @@ Consolida todas as regras, parâmetros técnicos, scripts de automação e liç�
 20. **Anatomia e contato:** conferir braço inteiro (ombro, cotovelo, pulso coerentes), pernas saindo da mesma pélvis e mão realmente tocando o objeto (volante, bebê). Não esticar o braço para alcançar objeto: reposicionar o objeto ou simplificar a pose.
 21. **Comparar com a referência, não só com o plano:** depois de renderizar, colocar quadros do vídeo ao lado de quadros da referência (história aprovada) e comparar enquadramento, quantidade de cenário, céu e proporção do personagem. Se ficou mais pobre, corrigir o prompt e refazer, em vez de remendar à mão.
 22. **Kit de publicação:** depois da aprovação do vídeo, gerar o kit (ver [`references/PUBLISHING_KIT.md`](./references/PUBLISHING_KIT.md)): 5 títulos, descrição, comentário fixado e checklist. Postar continua dependendo do Nathan.
+23. **Ângulo antes do tema:** tema conhecido sem nada faltando não gera clique; o ângulo gera. Antes do roteiro, escrever em uma frase o ângulo ("o que o público acha que sabe" x "o que não encaixa"). A história tem que caber em uma frase que a pessoa repete ao enviar para alguém.
+24. **Teste das 2 frases:** título e capa saem antes do roteiro, e as 2 primeiras frases da fala têm que bater com a promessa do título. Contexto vai para depois. Definir antes de escrever **o único momento** para o qual a parte constrói e **a última frase** que fica.
+25. **Costura causal:** cada cena se liga à seguinte por "mas" ou "então", nunca por "e depois". Tudo o que aparece tem consequência (a arma de Tchekhov: objeto mostrado e nunca usado é cortado). Take que não traz informação nova é cortado.
+26. **Capa por quadro congelado:** a capa é o quadro mais estranho da parte (ameaça visível, objeto fora do lugar), com 3 camadas (fundo, assunto, texto curto). Teste do texto: se tirar a palavra "segredo" ou equivalente mata a curiosidade, o texto é bom. Capa não revela o final.
 
 ---
 

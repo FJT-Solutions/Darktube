@@ -500,6 +500,10 @@ async function inspectTikTokProfile(handleOrUrl, maxVideos = 10, waitAssistMs = 
 
   const medianViews = median(videos.map((v) => v.views));
   const qualifyingVideos = videos.filter((v) => v.passesVideoLimit);
+  // Outlier ratio per video (views / channel median): small channels are explained by format, not reach.
+  for (const v of videos) v.outlierRatio = medianViews > 0 ? Math.round((v.views / medianViews) * 100) / 100 : 0;
+  const outlierVideosCount = videos.filter((v) => v.outlierRatio >= 2).length;
+  const maxOutlierRatio = videos.length ? Math.max(...videos.map((v) => v.outlierRatio)) : 0;
   const aboveNormalVideos = qualifyingVideos.filter((v) => v.views >= Math.max(CRITERIA.tiktok.minViewsIn30d, medianViews * 0.85));
   const notIsolatedAccident = qualifyingVideos.length >= CRITERIA.tiktok.minQualifyingVideos
     && aboveNormalVideos.length >= CRITERIA.tiktok.minQualifyingVideos;
@@ -530,6 +534,8 @@ async function inspectTikTokProfile(handleOrUrl, maxVideos = 10, waitAssistMs = 
     worstViews,
     floorRatio,
     floorHolds,
+    outlierVideosCount,
+    maxOutlierRatio,
     qualifyingVideosCount: qualifyingVideos.length,
     notIsolatedAccident,
     qualifies,

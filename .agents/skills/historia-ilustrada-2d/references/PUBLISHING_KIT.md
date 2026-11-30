@@ -21,3 +21,8 @@ Preencher só com fatos da história. Traduzir a tensão, não a sintaxe do ingl
 
 ## Registro
 Anotar no Regras da série: título escolhido, parte, data de postagem e rede. Isso alimenta a janela de 10 dias entre posts.
+
+## Capa e título (regras 23 a 26 do SKILL.md)
+- Título e capa saem **antes** do roteiro; as 2 primeiras frases da fala batem com o título.
+- Capa = quadro congelado mais estranho da parte, em 3 camadas: fundo, assunto, texto curto.
+- Pergunta retórica e conhecimento oculto funcionam para suspense; não revelar o final.
