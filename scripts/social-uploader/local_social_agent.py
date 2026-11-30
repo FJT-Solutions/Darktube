@@ -698,6 +698,75 @@ def _check_console_enter_pressed() -> bool:
     return False
 
 
+def _wait_plain_chrome_login(
+    executable_path: str,
+    user_data_dir: Path,
+    url: str,
+    platform: str,
+    account_id: str,
+    pw_proxy: Optional[Dict[str, Any]],
+    timeout_sec: int,
+) -> Tuple[str, str]:
+    """Opens a normal Chrome window on the persistent profile and waits for the session cookie names to show up
+    in the profile's cookie DB (names only, never values). Returns (status, reason)."""
+    import subprocess
+
+    args = [
+        executable_path,
+        f"--user-data-dir={user_data_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--start-maximized",
+        url,
+    ]
+    if pw_proxy and pw_proxy.get("server"):
+        args.insert(1, f"--proxy-server={pw_proxy['server']}")
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        proc = subprocess.Popen(args, creationflags=creationflags)
+    except Exception as err:
+        return "error", f"chrome_nao_iniciou_{type(err).__name__}"
+
+    status, reason = "timeout", f"timeout_{timeout_sec}s"
+    start = time.time()
+    try:
+        while time.time() - start < timeout_sec:
+            if _check_console_enter_pressed():
+                status, reason = "skipped", "pulada_pelo_usuario_enter"
+                break
+            if has_session_cookie_names_in_sqlite(user_data_dir, platform):
+                print(f"[local-agent] Cookie de sessao de {platform.upper()} detectado para @{account_id}; fechando o Chrome.")
+                time.sleep(4)  # let Chrome finish writing the session before it is closed
+                status, reason = "logged_in_now", "login_concluido"
+                break
+            if proc.poll() is not None:
+                # The window was closed by the user; one last look at the cookie DB before giving up.
+                if has_session_cookie_names_in_sqlite(user_data_dir, platform):
+                    status, reason = "logged_in_now", "login_concluido"
+                else:
+                    status, reason = "skipped", "janela_fechada_pelo_usuario"
+                break
+            time.sleep(2.0)
+    finally:
+        if proc.poll() is None:
+            try:
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T"],
+                        capture_output=True,
+                        creationflags=creationflags,
+                    )
+                else:
+                    proc.terminate()
+                proc.wait(timeout=15)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+    return status, reason
+
+
 def _login_single_profile_target(
     account_id: str,
     platform: str,
@@ -810,6 +879,37 @@ def _login_single_profile_target(
     executable_path = resolve_chrome_executable()
     status = "pending"
     reason = "nao_concluido"
+
+    if plat == "tiktok" and executable_path:
+        # TikTok blocks the login of a Playwright-driven Chrome. Open a plain Chrome (no automation, no CDP)
+        # on the same profile and only watch the cookie DB for a session cookie, like gflow does.
+        status, reason = _wait_plain_chrome_login(
+            executable_path=executable_path,
+            user_data_dir=user_data_dir,
+            url=target_url,
+            platform=plat,
+            account_id=acc,
+            pw_proxy=pw_proxy,
+            timeout_sec=max(10, int(timeout_sec)),
+        )
+        update_profile_auth_status(
+            account_id=acc,
+            platform=plat,
+            logged_in=(status == "logged_in_now"),
+            needs_login=(status != "logged_in_now"),
+            reason=None if status == "logged_in_now" else reason,
+            config_path=config_path,
+            in_memory_profile=profile,
+        )
+        return {
+            "account_id": acc,
+            "label": label,
+            "platform": plat,
+            "status": status,
+            "reason": reason,
+            "has_proxy": has_proxy,
+            "dry_run": False,
+        }
 
     with sync_playwright() as p:
         launch_kwargs: Dict[str, Any] = {
