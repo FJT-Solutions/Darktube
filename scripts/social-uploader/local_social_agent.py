@@ -414,20 +414,61 @@ def is_logged_in_by_dom(page: Any, platform: str, current_url: str) -> bool:
 def detect_account_identity(page: Any, context: Any, platform: str) -> Optional[str]:
     """
     Best-effort: reads the PUBLIC handle/name of the account that is logged in on this profile
-    (never cookies or tokens). Returns None when it cannot be determined.
+    (never cookies or tokens). Returns None when it cannot be determined. Each strategy is tried
+    in order and failures are logged (no secrets) so a broken selector can be diagnosed.
     """
-    try:
-        if platform == "instagram":
+
+    def attempt(label: str, fn: Any) -> Optional[str]:
+        try:
+            value = fn()
+            return str(value).strip() if value else None
+        except Exception as err:
+            print(f"[local-agent] identidade {platform}/{label} falhou: {str(err)[:120]}")
+            return None
+
+    def slug_from_url(url: str, pattern: str) -> Optional[str]:
+        m = re.search(pattern, url or "")
+        return m.group(1) if m else None
+
+    strategies: List[Tuple[str, Any]] = []
+    if platform == "instagram":
+        def ig_api() -> Optional[str]:
             resp = context.request.get(
                 "https://www.instagram.com/api/v1/accounts/current_user/?edit=true",
                 headers={"X-IG-App-ID": "936619743392459"},
                 timeout=15000,
             )
-            if resp.ok:
-                user = (resp.json() or {}).get("user") or {}
-                if user.get("username"):
-                    return "@" + str(user["username"])
-        elif platform == "tiktok":
+            user = (resp.json() or {}).get("user") or {} if resp.ok else {}
+            return "@" + user["username"] if user.get("username") else None
+
+        def ig_userinfo() -> Optional[str]:
+            uid = next((c["value"] for c in context.cookies("https://www.instagram.com") if c.get("name") == "ds_user_id"), None)
+            if not uid:
+                return None
+            resp = context.request.get(
+                f"https://www.instagram.com/api/v1/users/{uid}/info/",
+                headers={"X-IG-App-ID": "936619743392459"},
+                timeout=15000,
+            )
+            user = (resp.json() or {}).get("user") or {} if resp.ok else {}
+            return "@" + user["username"] if user.get("username") else None
+
+        def ig_dom() -> Optional[str]:
+            page.goto("https://www.instagram.com/", timeout=30000)
+            page.wait_for_load_state("domcontentloaded")
+            page.wait_for_timeout(2500)
+            href = page.evaluate(
+                r"""() => { const a = [...document.querySelectorAll('a[href^="/"]')]
+                    .find(x => /^\/[A-Za-z0-9._]+\/$/.test(x.getAttribute('href')) &&
+                        /perfil|profile/i.test((x.innerText || '') + (x.getAttribute('aria-label') || '')));
+                    return a ? a.getAttribute('href') : null; }"""
+            )
+            slug = slug_from_url(href or "", r"^/([A-Za-z0-9._]+)/$")
+            return "@" + slug if slug else None
+
+        strategies = [("api", ig_api), ("userinfo", ig_userinfo), ("dom", ig_dom)]
+    elif platform == "tiktok":
+        def tt_state() -> Optional[str]:
             page.goto("https://www.tiktok.com/", timeout=30000)
             page.wait_for_load_state("domcontentloaded")
             uid = page.evaluate(
@@ -436,29 +477,61 @@ def detect_account_identity(page: Any, context: Any, platform: str) -> Optional[
                     const u = (d.__DEFAULT_SCOPE__['webapp.app-context'] || {}).user || {};
                     return u.uniqueId || null; } catch (e) { return null; } }"""
             )
-            if uid:
-                return "@" + str(uid)
-        elif platform == "facebook":
+            return "@" + uid if uid else None
+
+        def tt_profile_redirect() -> Optional[str]:
+            page.goto("https://www.tiktok.com/profile", timeout=30000)
+            page.wait_for_load_state("domcontentloaded")
+            page.wait_for_timeout(3000)
+            slug = slug_from_url(page.url, r"tiktok\.com/@([A-Za-z0-9._]+)")
+            return "@" + slug if slug else None
+
+        def tt_nav() -> Optional[str]:
+            page.goto("https://www.tiktok.com/", timeout=30000)
+            page.wait_for_timeout(3000)
+            href = page.evaluate(
+                "() => { const a = document.querySelector('a[data-e2e=\"nav-profile\"], a[data-e2e=\"profile-icon\"]'); return a ? a.getAttribute('href') : null; }"
+            )
+            slug = slug_from_url(href or "", r"/@([A-Za-z0-9._]+)")
+            return "@" + slug if slug else None
+
+        strategies = [("state", tt_state), ("profile", tt_profile_redirect), ("nav", tt_nav)]
+    elif platform == "facebook":
+        def fb_h1() -> Optional[str]:
             page.goto("https://www.facebook.com/me", timeout=30000)
             page.wait_for_load_state("domcontentloaded")
-            page.wait_for_timeout(2500)
-            name = page.evaluate(
-                "() => { const h = document.querySelector('h1'); return h ? h.innerText.trim() : null; }"
-            )
-            if name and name.lower() not in ("facebook", "notificações", "notifications"):
-                return str(name)
-        elif platform == "youtube":
+            page.wait_for_timeout(3500)
+            name = page.evaluate("() => { const h = document.querySelector('h1'); return h ? h.innerText.trim() : null; }")
+            bad = ("facebook", "notificações", "notificacoes", "notifications", "")
+            return name if name and name.lower() not in bad else None
+
+        def fb_title() -> Optional[str]:
+            title = re.sub(r"^\(\d+\+?\)\s*", "", page.title() or "")
+            title = re.sub(r"\s*[|\-–]\s*Facebook\s*$", "", title).strip()
+            return title if title and title.lower() not in ("facebook", "notificações", "notifications") else None
+
+        def fb_url() -> Optional[str]:
+            slug = slug_from_url(page.url, r"facebook\.com/([A-Za-z0-9.]+)(?:[/?]|$)")
+            if slug and slug.lower() not in ("me", "profile.php", "home.php", "login", "watch", "reel"):
+                return slug
+            return None
+
+        strategies = [("h1", fb_h1), ("title", fb_title), ("url", fb_url)]
+    elif platform == "youtube":
+        def yt_studio() -> Optional[str]:
             if "studio.youtube.com" not in (page.url or ""):
                 page.goto("https://studio.youtube.com/", timeout=30000)
                 page.wait_for_load_state("domcontentloaded")
             page.wait_for_timeout(3000)
-            name = page.evaluate(
-                "() => { const e = document.querySelector('#entity-name'); return e ? e.innerText.trim() : null; }"
-            )
-            if name:
-                return str(name)
-    except Exception:
-        return None
+            return page.evaluate("() => { const e = document.querySelector('#entity-name'); return e ? e.innerText.trim() : null; }")
+
+        strategies = [("studio", yt_studio)]
+
+    for label, fn in strategies:
+        name = attempt(label, fn)
+        if name:
+            return name
+    print(f"[local-agent] identidade {platform}: nenhuma estrategia funcionou")
     return None
 
 

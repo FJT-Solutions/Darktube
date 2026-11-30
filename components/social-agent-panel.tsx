@@ -1025,8 +1025,8 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                       {job.error_message ? ` — ${job.error_message}` : ""}
                     </span>
                     <Badge
-                      variant={job.status === "completed" ? "default" : job.status === "failed" ? "destructive" : "secondary"}
-                      className="text-[10px] shrink-0"
+                      variant={job.status === "failed" ? "destructive" : "secondary"}
+                      className={`text-[10px] shrink-0 ${job.status === "completed" ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30" : ""}`}
                     >
                       {job.rehearsed_at && job.status === "pending" ? "ensaiado" : job.status}
                     </Badge>
