@@ -752,6 +752,23 @@ def _wait_plain_chrome_login(
         except Exception:
             return False
 
+    def read_identity_over_cdp() -> Optional[str]:
+        # Logged in now: borrow the open Chrome over CDP to read the public handle (passport API first, then pages).
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as pw:
+                browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}", timeout=8000)
+                try:
+                    ctx = browser.contexts[0]
+                    page = next((pg for pg in ctx.pages if not pg.is_closed()), None) or ctx.new_page()
+                    return detect_account_identity(page, ctx, platform)
+                finally:
+                    browser.close()
+        except Exception as err:
+            print(f"[local-agent] identidade {platform}/cdp falhou: {str(err)[:120]}")
+            return None
+
+    identity: Optional[str] = None
     status, reason = "timeout", f"timeout_{timeout_sec}s"
     start = time.time()
     last_cdp_check = 0.0
@@ -767,6 +784,7 @@ def _wait_plain_chrome_login(
             if cdp_hit or has_session_cookie_names_in_sqlite(user_data_dir, platform):
                 print(f"[local-agent] Cookie de sessao de {platform.upper()} detectado para @{account_id}; fechando o Chrome.")
                 time.sleep(4)  # let Chrome finish writing the session before it is closed
+                identity = read_identity_over_cdp()
                 status, reason = "logged_in_now", "login_concluido"
                 break
             if proc.poll() is not None:
@@ -805,7 +823,7 @@ def _wait_plain_chrome_login(
                         proc.kill()
                 except Exception:
                     pass
-    return status, reason
+    return status, reason, identity
 
 
 def _login_single_profile_target(
@@ -924,7 +942,7 @@ def _login_single_profile_target(
     if plat == "tiktok" and executable_path:
         # TikTok blocks the login of a Playwright-driven Chrome. Open a plain Chrome (no automation, no CDP)
         # on the same profile and only watch the cookie DB for a session cookie, like gflow does.
-        status, reason = _wait_plain_chrome_login(
+        status, reason, tt_identity = _wait_plain_chrome_login(
             executable_path=executable_path,
             user_data_dir=user_data_dir,
             url=target_url,
@@ -941,7 +959,10 @@ def _login_single_profile_target(
             reason=None if status == "logged_in_now" else reason,
             config_path=config_path,
             in_memory_profile=profile,
+            identity=tt_identity,
         )
+        if tt_identity:
+            print(f"[local-agent] Conta detectada em {plat.upper()}: {tt_identity}")
         return {
             "account_id": acc,
             "label": label,
