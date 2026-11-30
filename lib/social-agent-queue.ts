@@ -267,11 +267,10 @@ export function resolveExecutor(
     return requestedExecutor;
   }
 
-  const cleanAcc = sanitizeAccountId(accountId);
-  if (cleanAcc !== 'default') {
-    return 'local_agent';
-  }
-  return 'extension';
+  // Publishing is owned by the local agent for every account (28-30/11/2026 decision):
+  // the extension only publishes when explicitly requested, so both engines never race for the same job.
+  void accountId;
+  return 'local_agent';
 }
 
 export async function enqueueSocialJob(

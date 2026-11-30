@@ -143,6 +143,8 @@ export async function getSocialAccounts(userId?: string): Promise<SocialAccount[
       acc.localProfile = true;
       acc.hasProxy = Boolean(acc.hasProxy ?? acc.extra?.hasProxy);
       acc.needsLogin = Boolean(acc.needsLogin ?? acc.extra?.needsLogin);
+      // Local-agent profiles own their session: a stale VPS "*_expired.json" must not keep the card red.
+      if (acc.id === 'default') acc.expired = acc.needsLogin;
     }
 
     if (acc.id !== 'default') {

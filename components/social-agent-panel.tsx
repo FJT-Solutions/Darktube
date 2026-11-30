@@ -819,7 +819,10 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
               }`}
             >
               {extAgent?.online ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
-              Extensão Chrome (1 conta/rede): {extAgent?.online ? `Online (${extAgent.info?.mode === "live" ? "Live" : "Ensaio"})` : "Offline"}
+              Extensão Chrome (Flow e outras funções): {extAgent?.online ? "Ativa" : "Offline"}
+            </Badge>
+            <Badge variant="outline" className="text-[11px]">
+              Publica: Agente Local {localAgent?.online ? (localAgent.info?.mode === "live" ? "(real)" : "(ensaio, não publica)") : "(offline)"}
             </Badge>
             <Badge variant="secondary" className="text-[11px]">
               Fila pendente: {totalPending}
