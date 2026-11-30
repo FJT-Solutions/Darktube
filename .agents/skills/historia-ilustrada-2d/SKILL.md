@@ -40,6 +40,12 @@ Consolida todas as regras, parâmetros técnicos, scripts de automação e liç�
     - **YouTube (Série / Longa):** Partes de **35–55 s** garantem excelente dinamismo antes da junção no longa-metragem (`merge_all.mjs`).
 15. **Flashback & Consistência Temporal:** Para flashbacks (ex.: Jair e Osvaldo jovens nos anos 80), gerar folhas de personagem dedicadas de época (sem cabelos brancos/rugas, roupas da época), mantendo a mesma paleta visual.
 16. **Proibição de Comandos Destrutivos:** Nunca fazer `git commit`, `git push` ou deploy sem autorização direta.
+17. **Portão de entrega (`scripts/final_check.mjs`):** antes de entregar qualquer parte, rodar o script com o spec e o MP4. Ele bloqueia (exit 1) se faltar legenda, símbolo proibido na legenda, voz, faixa de áudio, duração mínima ou volume. Avisa quando a fala cita um nome que a descrição da cena não mostra. Ele confere arquivos e faixas, **não a imagem**: a prancha de contato (regra 11) continua obrigatória. Ouvir o mix para SFX e chuva, porque o spec resolvido não os lista.
+18. **Roteiro de retenção:** a 1ª frase é o ato mais estranho da história; depois, uma ação visível por frase; o motivo só aparece no fim ("Você vê,"). Cada parte termina no ponto mais tenso, com chamada para a parte seguinte e, se for série, contador de partes. Nenhum take dura mais de 3 s sem mudar a imagem (corte, zoom, novo elemento ou estado do objeto).
+19. **Ameaça visível:** em cena de suspense, a ameaça tem que ser legível na imagem (silhueta, posição, objeto), não só no som. Antes de gerar, escrever no plano de takes **onde** e **quando** ela aparece. Quando a fala cita o personagem ameaçador (ex.: Severino), ele aparece no take, sem exceção.
+20. **Anatomia e contato:** conferir braço inteiro (ombro, cotovelo, pulso coerentes), pernas saindo da mesma pélvis e mão realmente tocando o objeto (volante, bebê). Não esticar o braço para alcançar objeto: reposicionar o objeto ou simplificar a pose.
+21. **Comparar com a referência, não só com o plano:** depois de renderizar, colocar quadros do vídeo ao lado de quadros da referência (história aprovada) e comparar enquadramento, quantidade de cenário, céu e proporção do personagem. Se ficou mais pobre, corrigir o prompt e refazer, em vez de remendar à mão.
+22. **Kit de publicação:** depois da aprovação do vídeo, gerar o kit (ver [`references/PUBLISHING_KIT.md`](./references/PUBLISHING_KIT.md)): 5 títulos, descrição, comentário fixado e checklist. Postar continua dependendo do Nathan.
 
 ---
 
@@ -54,6 +60,7 @@ Consolida todas as regras, parâmetros técnicos, scripts de automação e liç�
 | [`trim_pauses.mjs`](./scripts/trim_pauses.mjs) | Detector e podador de silêncios desnecessários em faixas unificadas, gerando mapa de cortes (`cuts`) e `timeline_pN_trim.json`. |
 | [`chroma_cutout.py`](./scripts/chroma_cutout.py) | Recorte alfa de alta precisão em `#00FF00` com proteção `is_ink` para traços pretos e despill de borda. |
 | [`merge_parts.mjs`](./scripts/merge_parts.mjs) | Junta partes sequenciais com normalização de vídeo (`1920×1080@30fps`, lanczos) e áudio stereo 44.1kHz AAC. |
+| [`final_check.mjs`](./scripts/final_check.mjs) | Portão de entrega: legenda, voz, áudio, duração, volume e aviso de nome citado que a cena não mostra. Exit 1 bloqueia. |
 | [`merge_all.mjs`](./scripts/merge_all.mjs) | Compila o filme completo com prancha de contato 14-tiles e upload automático para o storage. |
 
 ---

@@ -505,10 +505,17 @@ async function inspectTikTokProfile(handleOrUrl, maxVideos = 10, waitAssistMs = 
     && aboveNormalVideos.length >= CRITERIA.tiktok.minQualifyingVideos;
   const qualifies = followers >= CRITERIA.tiktok.minFollowers && notIsolatedAccident;
 
+  // Floor test (worst video): a format is proven when even the weakest video holds up.
+  // Informational + score bonus only; it does not change the approved qualification criteria.
+  const worstViews = videos.length ? Math.min(...videos.map((v) => v.views)) : 0;
+  const floorRatio = medianViews > 0 ? Math.round((worstViews / medianViews) * 100) / 100 : 0;
+  const floorHolds = videos.length >= 3 && floorRatio >= 0.3;
+
   const score = Math.round(
     (qualifyingVideos.length * 25) +
     (Math.min(followers, 500_000) / 10_000) +
-    (median(videos.map((v) => v.viewsPerDay)) / 1_000)
+    (median(videos.map((v) => v.viewsPerDay)) / 1_000) +
+    (floorHolds ? 15 : 0)
   );
 
   return {
@@ -520,6 +527,9 @@ async function inspectTikTokProfile(handleOrUrl, maxVideos = 10, waitAssistMs = 
     notFound: Boolean(snap?.notFound),
     printPath,
     medianViews,
+    worstViews,
+    floorRatio,
+    floorHolds,
     qualifyingVideosCount: qualifyingVideos.length,
     notIsolatedAccident,
     qualifies,
