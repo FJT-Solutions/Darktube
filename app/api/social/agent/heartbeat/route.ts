@@ -57,7 +57,17 @@ export async function POST(request: Request) {
               : [];
             const needsLogin =
               Boolean(p.needsLogin) || p.authStatus === 'needs_login' || needsLoginPlatforms.length > 0;
+            const identities: Record<string, string> = {};
+            if (p.identities && typeof p.identities === 'object') {
+              for (const [k, v] of Object.entries(p.identities as Record<string, unknown>)) {
+                const plat = k.toLowerCase();
+                if (ALLOWED_SOCIAL_PLATFORMS.includes(plat as SocialPlatform) && typeof v === 'string' && v.trim()) {
+                  identities[plat] = v.trim().slice(0, 80);
+                }
+              }
+            }
             return {
+              identities,
               id,
               label,
               platforms: platforms.length > 0 ? platforms : ALLOWED_SOCIAL_PLATFORMS,

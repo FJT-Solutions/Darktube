@@ -100,6 +100,27 @@ export function resolvePlatformTargetAccounts(
   return ['default'];
 }
 
+interface FacebookPageRef { id: string; name?: string; resolved: boolean }
+
+/**
+ * Resolve the wanted Facebook Page (numeric id, slug, name or URL) against the pages synced for the account.
+ * `resolved` is true only when a numeric id was found; the local agent refuses to publish live otherwise.
+ */
+function resolveFacebookPage(account: SocialAccount | undefined, wanted: string): FacebookPageRef {
+  const raw = wanted.trim();
+  const norm = (s: unknown) => String(s || '').trim().toLowerCase();
+  const numericFromUrl = (s: string) => s.match(/[?&](?:id|asset_id)=(\d{5,})/)?.[1] || s.match(/\/(\d{8,})(?:[/?]|$)/)?.[1];
+  const pages: Array<{ id?: string; name?: string; url?: string }> = Array.isArray(account?.extra?.pages)
+    ? account!.extra.pages
+    : [];
+
+  const w = norm(raw);
+  const hit = pages.find((p) => norm(p.id) === w || norm(p.name) === w || (p.url && norm(p.url) === w) || (p.url && norm(p.url).endsWith(`/${w}`)));
+  const candidates = [hit?.id, hit?.url ? numericFromUrl(hit.url) : undefined, numericFromUrl(raw), raw].filter(Boolean) as string[];
+  const numeric = candidates.find((c) => /^\d{5,}$/.test(c));
+  return { id: numeric || hit?.id || raw, name: hit?.name, resolved: Boolean(numeric) };
+}
+
 export async function triggerSocialDispatcher(options: DispatchOptions): Promise<{ success: boolean; error?: string }> {
   const { post } = options;
   if (!post || !post.id) {
@@ -222,6 +243,13 @@ export async function triggerSocialDispatcher(options: DispatchOptions): Promise
             ? 'local_agent'
             : 'extension';
 
+        // Página do Facebook: aceita ID, nome, apelido ou URL (front, MCP ou agendamento) e resolve para o ID numérico.
+        const accountPageWanted =
+          (remodelData?.facebook_page_by_account && remodelData.facebook_page_by_account[accId]) || facebookPageId;
+        const fbPage = plat === 'facebook' && accountPageWanted
+          ? resolveFacebookPage(accObj, String(accountPageWanted))
+          : null;
+
         await enqueueSocialJob(resolvedUserId, {
           platform: plat as SocialPlatform,
           action: 'publish',
@@ -234,7 +262,7 @@ export async function triggerSocialDispatcher(options: DispatchOptions): Promise
           title: post.title || options.title || 'Dark Clip',
           description: fullCaption,
           extra: {
-            ...(facebookPageId && plat === 'facebook' ? { facebookPageId } : {}),
+            ...(fbPage ? { facebookPageId: fbPage.id, facebookPageName: fbPage.name, facebookPageResolved: fbPage.resolved } : {}),
             ...(accLabel ? { accountLabel: accLabel } : {}),
           },
         });

@@ -233,6 +233,7 @@ def update_profile_auth_status(
     reason: Optional[str] = None,
     config_path: Path = DEFAULT_CONFIG_PATH,
     in_memory_profile: Optional[Dict[str, Any]] = None,
+    identity: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Atualiza o estado de autenticacao (apenas booleanos e timestamp, ZERO cookies/senhas/proxies)
@@ -249,6 +250,19 @@ def update_profile_auth_status(
 
     cfg = load_local_config(config_path)
     profiles = cfg.setdefault("profiles", {})
+
+    # Keep the last known public handle (display name only) across status refreshes.
+    prev_identity = None
+    for src in (profiles.get(acc), in_memory_profile):
+        if isinstance(src, dict) and isinstance(src.get("auth_status"), dict):
+            prev = src["auth_status"].get(plat)
+            if isinstance(prev, dict) and prev.get("identity"):
+                prev_identity = prev["identity"]
+    if identity:
+        status_entry["identity"] = str(identity)[:80]
+    elif prev_identity and logged_in:
+        status_entry["identity"] = prev_identity
+
     if acc in profiles and isinstance(profiles[acc], dict):
         auth_map = profiles[acc].get("auth_status")
         if not isinstance(auth_map, dict):
@@ -395,6 +409,57 @@ def is_logged_in_by_dom(page: Any, platform: str, current_url: str) -> bool:
     except Exception:
         return False
     return False
+
+
+def detect_account_identity(page: Any, context: Any, platform: str) -> Optional[str]:
+    """
+    Best-effort: reads the PUBLIC handle/name of the account that is logged in on this profile
+    (never cookies or tokens). Returns None when it cannot be determined.
+    """
+    try:
+        if platform == "instagram":
+            resp = context.request.get(
+                "https://www.instagram.com/api/v1/accounts/current_user/?edit=true",
+                headers={"X-IG-App-ID": "936619743392459"},
+                timeout=15000,
+            )
+            if resp.ok:
+                user = (resp.json() or {}).get("user") or {}
+                if user.get("username"):
+                    return "@" + str(user["username"])
+        elif platform == "tiktok":
+            page.goto("https://www.tiktok.com/", timeout=30000)
+            page.wait_for_load_state("domcontentloaded")
+            uid = page.evaluate(
+                """() => { try {
+                    const d = JSON.parse(document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__').textContent);
+                    const u = (d.__DEFAULT_SCOPE__['webapp.app-context'] || {}).user || {};
+                    return u.uniqueId || null; } catch (e) { return null; } }"""
+            )
+            if uid:
+                return "@" + str(uid)
+        elif platform == "facebook":
+            page.goto("https://www.facebook.com/me", timeout=30000)
+            page.wait_for_load_state("domcontentloaded")
+            page.wait_for_timeout(2500)
+            name = page.evaluate(
+                "() => { const h = document.querySelector('h1'); return h ? h.innerText.trim() : null; }"
+            )
+            if name and name.lower() not in ("facebook", "notificações", "notifications"):
+                return str(name)
+        elif platform == "youtube":
+            if "studio.youtube.com" not in (page.url or ""):
+                page.goto("https://studio.youtube.com/", timeout=30000)
+                page.wait_for_load_state("domcontentloaded")
+            page.wait_for_timeout(3000)
+            name = page.evaluate(
+                "() => { const e = document.querySelector('#entity-name'); return e ? e.innerText.trim() : null; }"
+            )
+            if name:
+                return str(name)
+    except Exception:
+        return None
+    return None
 
 
 def is_logged_in_session(page: Any, context: Any, platform: str) -> bool:
@@ -688,6 +753,7 @@ def _login_single_profile_target(
                         active_page.wait_for_timeout(1500)
                     except Exception:
                         time.sleep(1.5)
+                    identity = detect_account_identity(active_page, context, plat)
                     update_profile_auth_status(
                         account_id=acc,
                         platform=plat,
@@ -696,7 +762,10 @@ def _login_single_profile_target(
                         reason=None,
                         config_path=config_path,
                         in_memory_profile=profile,
+                        identity=identity,
                     )
+                    if identity:
+                        print(f"[local-agent] Conta detectada em {plat.upper()}: {identity}")
                     if first_check and not force:
                         status = "already_logged_in"
                         reason = "sessao_ativa_confirmada"
@@ -1581,6 +1650,10 @@ def resolve_target_url_for_job(job: Dict[str, Any]) -> str:
         return post_url or PLATFORM_URLS["tiktok"]["content"]
     if platform == "facebook":
         if action == "publish":
+            # Meta Business Suite selects the target Page through asset_id (numeric Page ID only).
+            page_id = str(payload.get("facebookPageId") or "").strip()
+            if page_id.isdigit():
+                return f"{PLATFORM_URLS['facebook']['publish']}?asset_id={page_id}"
             return PLATFORM_URLS["facebook"]["publish"]
         return post_url or PLATFORM_URLS["facebook"]["content"]
     if platform == "youtube":
@@ -1764,6 +1837,21 @@ def _interact_browser_flow(
         return {"ok": True, "dryRun": False, "publishedUrl": page.url}
 
     if platform == "facebook" and action == "publish":
+        wanted_page = str(payload.get("facebookPageId") or "").strip()
+        if wanted_page:
+            if wanted_page.isdigit():
+                steps.append(f"pagina alvo do Facebook: asset_id={wanted_page} (via Meta Business Suite)")
+            elif dry_run:
+                steps.append(
+                    f"AVISO: pagina '{wanted_page}' nao tem ID numerico; em modo real a publicacao seria bloqueada"
+                )
+            else:
+                # Never fall back to the account's default Page when a specific one was requested.
+                return {
+                    "ok": False,
+                    "dryRun": False,
+                    "error": f"Pagina '{wanted_page}' sem ID numerico: publicacao bloqueada para nao postar na pagina errada.",
+                }
         file_input = page.locator('input[type="file"][accept*="video"], input[type="file"]').first
         if file_input.count() > 0 and video_file and video_file.exists():
             file_input.set_input_files(str(video_file))
@@ -2238,6 +2326,12 @@ def build_heartbeat_payload(
             "needsLogin": needs_login,
             "needsLoginPlatforms": needs_login_plats,
             "authStatus": "needs_login" if needs_login else "logged_in",
+            "identities": {
+                plat: (prof.get("auth_status") or {}).get(plat, {}).get("identity")
+                for plat in prof_platforms
+                if isinstance((prof.get("auth_status") or {}).get(plat), dict)
+                and (prof.get("auth_status") or {}).get(plat, {}).get("identity")
+            },
         })
 
     return {

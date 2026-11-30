@@ -45,6 +45,7 @@ interface AgentProfileInfo {
   needsLogin?: boolean;
   needsLoginPlatforms?: string[];
   authStatus?: "logged_in" | "needs_login";
+  identities?: Record<string, string>;
 }
 
 interface AgentInfo {
@@ -882,6 +883,7 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                 const isOnlineInLocalAgent = Boolean(localAgent?.online && localAgentAccounts.includes(acc.id));
                 const needsLogin = isAccountNeedingLogin(acc.platform, acc.id, acc);
                 const loginCmd = `python scripts/social-uploader/local_social_agent.py --login ${acc.id} --platform ${acc.platform}`;
+                const connectedAs = localAgentProfiles.find((p) => p.id === acc.id)?.identities?.[acc.platform];
 
                 return (
                   <div
@@ -899,6 +901,13 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                           <span className="font-bold text-foreground truncate">{acc.name || acc.id}</span>
                           <span className="text-[10px] font-mono text-muted-foreground">@{acc.id}</span>
                         </div>
+                        {!needsLogin && (
+                          <p className="text-[10px] mt-0.5 text-emerald-300/90 truncate">
+                            {connectedAs
+                              ? `Logada como ${connectedAs}`
+                              : "Conta logada não identificada (clique em Reconectar para ler)"}
+                          </p>
+                        )}
                         <div className="flex items-center gap-1.5 mt-1 flex-wrap">
                           {needsLogin && (
                             <Badge
