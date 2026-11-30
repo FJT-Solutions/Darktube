@@ -386,10 +386,10 @@ def is_logged_in_by_dom(page: Any, platform: str, current_url: str) -> bool:
         if platform == "tiktok":
             if "/login" in url_lower:
                 return False
-            loc = page.locator(
-                '[data-e2e="profile-icon"], a[href*="/tiktokstudio/upload"], '
-                'div[contenteditable="true"], input[type="file"]'
-            )
+            # Logged-out pages also render file inputs and contenteditable boxes, so only logged-in-only markers count.
+            if page.locator('[data-e2e="top-login-button"], #header-login-button').count() > 0:
+                return False
+            loc = page.locator('[data-e2e="profile-icon"], [data-e2e="upload-icon"]')
             return loc.count() > 0
         if platform == "facebook":
             if "/login" in url_lower or "checkpoint" in url_lower:
@@ -655,7 +655,8 @@ def check_profile_logged_in_fast(profile: Dict[str, Any], platform: str) -> bool
     if has_session_cookie_names_in_sqlite(user_data_dir, plat):
         return True
 
-    if plat_auth.get("logged_in") is True:
+    # TikTok: a stale logged_in flag (set by the old loose DOM check) must not override missing session cookies.
+    if plat != "tiktok" and plat_auth.get("logged_in") is True:
         return True
 
     return False
