@@ -1474,7 +1474,8 @@ def start_worker_detached() -> bool:
     cmd = [_gui_python(), str(Path(__file__).resolve()), "--log-file", str(AGENT_LOG_PATH)]
     kwargs: Dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if os.name == "nt":
-        kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        kwargs["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000
     else:
         kwargs["start_new_session"] = True
     try:
@@ -1703,7 +1704,9 @@ def execute_instagram_archive_job(
     else:
         child_env.pop("INSTAGRAM_PROXY", None)
 
-    proc = subprocess.run(cmd, cwd=str(SCRIPT_DIR), env=child_env, capture_output=True, text=True, timeout=120)
+    # Under pythonw there is no console, so a child process would open its own window: CREATE_NO_WINDOW on Windows.
+    run_flags = 0x08000000 if os.name == "nt" else 0
+    proc = subprocess.run(cmd, cwd=str(SCRIPT_DIR), env=child_env, capture_output=True, text=True, timeout=120, creationflags=run_flags)
     parsed = parse_last_json_block(proc.stdout)
     if proc.returncode == 0 and parsed and parsed.get("ok"):
         parsed["has_proxy"] = bool(profile.get("proxy"))
