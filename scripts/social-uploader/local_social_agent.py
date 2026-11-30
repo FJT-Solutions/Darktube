@@ -709,11 +709,21 @@ def _wait_plain_chrome_login(
 ) -> Tuple[str, str]:
     """Opens a normal Chrome window on the persistent profile and waits for the session cookie names to show up
     in the profile's cookie DB (names only, never values). Returns (status, reason)."""
+    import socket
     import subprocess
+
+    # Chrome keeps its Cookies file locked while it runs, so the DB cannot be read live. A local debugging port
+    # (loopback only) lets us read the cookie NAMES from the running browser without touching the page.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        cdp_port = sock.getsockname()[1]
 
     args = [
         executable_path,
         f"--user-data-dir={user_data_dir}",
+        f"--remote-debugging-port={cdp_port}",
+        "--remote-debugging-address=127.0.0.1",
+        "--disable-blink-features=AutomationControlled",
         "--no-first-run",
         "--no-default-browser-check",
         "--start-maximized",
@@ -727,14 +737,34 @@ def _wait_plain_chrome_login(
     except Exception as err:
         return "error", f"chrome_nao_iniciou_{type(err).__name__}"
 
+    def session_cookie_visible() -> bool:
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as pw:
+                browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}", timeout=5000)
+                try:
+                    cookies: List[Dict[str, Any]] = []
+                    for ctx in browser.contexts:
+                        cookies.extend(ctx.cookies())
+                finally:
+                    browser.close()  # only drops our connection; the user's window stays open
+            return is_logged_in_by_cookies(platform, cookies, "")
+        except Exception:
+            return False
+
     status, reason = "timeout", f"timeout_{timeout_sec}s"
     start = time.time()
+    last_cdp_check = 0.0
     try:
         while time.time() - start < timeout_sec:
             if _check_console_enter_pressed():
                 status, reason = "skipped", "pulada_pelo_usuario_enter"
                 break
-            if has_session_cookie_names_in_sqlite(user_data_dir, platform):
+            cdp_hit = False
+            if time.time() - last_cdp_check >= 4.0:
+                last_cdp_check = time.time()
+                cdp_hit = session_cookie_visible()
+            if cdp_hit or has_session_cookie_names_in_sqlite(user_data_dir, platform):
                 print(f"[local-agent] Cookie de sessao de {platform.upper()} detectado para @{account_id}; fechando o Chrome.")
                 time.sleep(4)  # let Chrome finish writing the session before it is closed
                 status, reason = "logged_in_now", "login_concluido"
@@ -749,19 +779,30 @@ def _wait_plain_chrome_login(
             time.sleep(2.0)
     finally:
         if proc.poll() is None:
+            # Graceful close over CDP (Browser.close flushes the cookie DB); taskkill without /F cannot close
+            # Chrome's windowless child processes, so it is only the last resort.
             try:
-                if os.name == "nt":
-                    subprocess.run(
-                        ["taskkill", "/PID", str(proc.pid), "/T"],
-                        capture_output=True,
-                        creationflags=creationflags,
-                    )
-                else:
-                    proc.terminate()
+                from playwright.sync_api import sync_playwright
+                with sync_playwright() as pw:
+                    browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}", timeout=5000)
+                    try:
+                        browser.new_browser_cdp_session().send("Browser.close")
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            try:
                 proc.wait(timeout=15)
             except Exception:
                 try:
-                    proc.kill()
+                    if os.name == "nt":
+                        subprocess.run(
+                            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                            capture_output=True,
+                            creationflags=creationflags,
+                        )
+                    else:
+                        proc.kill()
                 except Exception:
                     pass
     return status, reason
