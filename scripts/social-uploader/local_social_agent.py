@@ -521,7 +521,16 @@ def detect_account_identity(page: Any, context: Any, platform: str) -> Optional[
             slug = slug_from_url(href or "", r"/@([A-Za-z0-9._]+)")
             return "@" + slug if slug else None
 
-        strategies = [("state", tt_state), ("profile", tt_profile_redirect), ("nav", tt_nav), ("link", tt_avatar_link)]
+        def tt_passport() -> Optional[str]:
+            resp = context.request.get(
+                "https://www.tiktok.com/passport/web/account/info/?aid=1459&app_language=pt-BR&device_platform=web_pc",
+                timeout=15000,
+            )
+            data = (resp.json() or {}).get("data") or {} if resp.ok else {}
+            handle = data.get("username") or data.get("unique_id")
+            return "@" + handle if handle else None
+
+        strategies = [("passport", tt_passport), ("state", tt_state), ("profile", tt_profile_redirect), ("nav", tt_nav), ("link", tt_avatar_link)]
     elif platform == "facebook":
         def fb_h1() -> Optional[str]:
             page.goto("https://www.facebook.com/me", timeout=30000)
@@ -2042,6 +2051,30 @@ def _interact_browser_flow(
     return {"ok": False, "dryRun": dry_run, "error": f"Combinacao nao suportada: {platform}/{action}"}
 
 
+def resolve_facebook_numeric_page_id(page: Any, wanted: str) -> Optional[str]:
+    """Opens the Page (slug or URL) with the logged-in profile and reads its numeric id from the page source."""
+    wanted = (wanted or "").strip()
+    if not wanted:
+        return None
+    url = wanted if wanted.startswith("http") else f"https://www.facebook.com/{wanted.lstrip('/')}"
+    page.goto(url, timeout=45000)
+    page.wait_for_load_state("domcontentloaded")
+    page.wait_for_timeout(2500)
+    html = page.content()
+    for pattern in (
+        r'"pageID":"(\d{5,})"',
+        r'"page_id":"(\d{5,})"',
+        r'"delegate_page":\{"id":"(\d{5,})"',
+        r'fb://page/\?id=(\d{5,})',
+        r'"entity_id":"(\d{5,})"',
+        r'profile\.php\?id=(\d{5,})',
+    ):
+        m = re.search(pattern, html)
+        if m:
+            return m.group(1)
+    return None
+
+
 def execute_browser_job(
     job: Dict[str, Any],
     profile: Dict[str, Any],
@@ -2213,6 +2246,24 @@ def execute_browser_job(
             current_url = page.url
             logged_in = is_logged_in_session(page, context, platform)
             steps.append(f"navegador real aberto em {current_url} | logged_in={logged_in}")
+
+            if logged_in and platform == "facebook" and action == "publish":
+                wanted_page = str(payload.get("facebookPageId") or "").strip()
+                if wanted_page and not wanted_page.isdigit():
+                    try:
+                        numeric_id = resolve_facebook_numeric_page_id(page, wanted_page)
+                    except Exception as res_err:
+                        numeric_id = None
+                        steps.append(f"falha ao resolver ID da pagina '{wanted_page}': {type(res_err).__name__}")
+                    if numeric_id:
+                        steps.append(f"pagina '{wanted_page}' resolvida para ID {numeric_id}")
+                        payload["facebookPageId"] = numeric_id
+                        try:
+                            page.goto(f"{PLATFORM_URLS['facebook']['publish']}?asset_id={numeric_id}", timeout=45000)
+                            page.wait_for_load_state("domcontentloaded")
+                            page.wait_for_timeout(2500)
+                        except Exception as nav_err2:
+                            steps.append(f"aviso ao abrir a pagina alvo: {type(nav_err2).__name__}")
 
             if not logged_in:
                 context.close()

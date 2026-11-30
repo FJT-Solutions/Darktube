@@ -927,9 +927,9 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                                   <span className="truncate text-foreground/90">{pg.name}</span>
                                   <span
                                     className={`font-mono shrink-0 ${/^\d{5,}$/.test(String(pg.id)) ? "text-muted-foreground" : "text-amber-400"}`}
-                                    title={/^\d{5,}$/.test(String(pg.id)) ? "ID numérico" : "Sem ID numérico: não publica em modo real"}
+                                    title={/^\d{5,}$/.test(String(pg.id)) ? "ID numérico" : "Sem ID numérico: o agente descobre o ID ao publicar; se não achar, bloqueia"}
                                   >
-                                    {/^\d{5,}$/.test(String(pg.id)) ? pg.id : `${pg.id} (sem ID)`}
+                                    {/^\d{5,}$/.test(String(pg.id)) ? pg.id : `${pg.id} (ID ao publicar)`}
                                   </span>
                                 </li>
                               ))}
