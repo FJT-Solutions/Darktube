@@ -15,8 +15,8 @@ Seguranca & Isolamento (Regras de Ouro):
   2. O proxy fica SOMENTE no arquivo local `sessions/local_agent_profiles.json` (fora do git),
      NUNCA vai para o banco de dados e NUNCA e impresso no terminal/logs.
   3. O agente SO pega jobs das contas para as quais possui perfil local configurado.
-  4. Modo ENSAIO (`dry_run=True`) ativo por padrao com trava de publicacao (nunca clica no botao final
-     de publicar/salvar a menos que `--live` seja passado explicitamente).
+  4. Modo LIVE por padrao (publica de verdade). Passe `--dry-run` para ensaiar: nesse modo o agente
+     nunca clica no botao final de publicar/salvar.
 
 Comandos de gerenciamento de perfis (modelo gflow):
   python scripts/social-uploader/local_social_agent.py --sync-accounts
@@ -2903,13 +2903,13 @@ def main() -> int:
         "--dry-run",
         action="store_true",
         default=False,
-        help="Modo Ensaio (ja e o padrao no worker; no --login-all simula a verificacao sequencial sem abrir rede real)",
+        help="Modo Ensaio (simula a publicacao no worker; no --login-all simula a verificacao sequencial sem abrir rede real)",
     )
     parser.add_argument(
         "--live",
         action="store_true",
         default=False,
-        help="Destrava publicacao real (sem --live o agente roda SEMPRE em modo ENSAIO)",
+        help="Publicacao real (ja e o padrao; mantido por compatibilidade). Use --dry-run para ensaiar",
     )
     parser.add_argument(
         "--no-browser-on-dry-run",
@@ -3083,9 +3083,8 @@ def main() -> int:
         )
 
     # 2. Modo Worker: consome a fila do DarkTube (Ensaio por padrao; --live somente se nao houver --dry-run)
-    dry_run = True
-    if args.live and not args.dry_run:
-        dry_run = False
+    # Live is the default so a fresh install is ready to post; --dry-run opts into rehearsal.
+    dry_run = bool(args.dry_run)
 
     token = resolve_token(args.token_env)
     if not token:
