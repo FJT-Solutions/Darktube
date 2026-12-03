@@ -146,26 +146,44 @@ function loadState(slug) {
 async function mine(profile, state) {
   log(`@@progress 0/5\n[1/5] mineracao (${profile.name}): lives de ${profile.topic} com muita visualizacao`)
   const seen = new Map()
+  const cookiesFile = [process.env.YTDLP_COOKIES, join(DIR, 'cookies.txt')].find((p) => p && existsSync(p))
+  const cookiesBrowser = process.env.YTDLP_COOKIES_BROWSER || (!cookiesFile && existsSync(join(process.env.LOCALAPPDATA || '', 'Vivaldi', 'User Data')) ? 'vivaldi' : '')
+  const ytdlpBase = [
+    '--js-runtimes', `node:${process.execPath}`,
+    ...(cookiesFile ? ['--cookies', cookiesFile] : cookiesBrowser ? ['--cookies-from-browser', cookiesBrowser] : []),
+  ]
   for (const q of profile.queries) {
-    const { out } = await sh('python', ['-m', 'yt_dlp', '--flat-playlist', '-J', q]).catch(() => ({ out: '{}' }))
+    const { out } = await sh('python', ['-m', 'yt_dlp', ...ytdlpBase, '--flat-playlist', '--add-header', 'Accept-Language:pt-BR,pt;q=0.9', '--extractor-args', 'youtube:lang=pt', '-J', q]).catch(() => ({ out: '{}' }))
     for (const e of JSON.parse(out.replace(/^\uFEFF/, '') || '{}').entries || []) if (e.id && !seen.has(e.id)) seen.set(e.id, e)
   }
   const isPt = /^pt/i.test(profile.language)
-  const PT = /[ãõçáéíóúâêô]|\b(ao vivo|jogando|explorando|hoje|pra|voc[eê]|primeira|zerando|com|do|da|no|na|dia|inicio|in[ií]cio|vamos)\b/i
+  const PT = /[ãõçáéíóúâêô]|\b(ao vivo|jogando|explorando|hoje|pra|voc[eê]|primeira|zerando|com|do|da|no|na|dia|inicio|in[ií]cio|vamos|parte|epis[oó]dio|pt-?br|br|alanzoka|gaules|cellbit|coringa|paulinho|jazzghost|loud|brksedu|davy\s*jones|smzinho|casimiro|games\s*eduuu|lipao|nobru|piuzinho|mount|felps)\b/i
+  const NO_TRAILER = /\b(trailers?|teasers?|official reveal|react(?:ing)? (?:to|ao|do) trailer|an[aá]lise (?:do|de) trailer|trailer breakdown)\b/i
   const pool = [...seen.values()].filter((e) =>
-    (!isPt || PT.test(e.title || '')) &&
+    !NO_TRAILER.test(e.title || '') &&
+    (!isPt || PT.test(`${e.title || ''} ${e.channel || ''} ${e.uploader || ''}`)) &&
     (e.duration || 0) >= profile.minDurationSec &&
     (e.view_count || 0) >= profile.minViews &&
     e.live_status !== 'is_live' &&
-    !state.used[e.id]
+    !(state.used[e.id]?.skip || (state.used[e.id]?.ranges?.length || 0) >= 3)
   )
   pool.sort((a, b) => b.view_count - a.view_count)
   log(`  ${seen.size} videos vistos, ${pool.length} lives elegiveis (>=${Math.round(profile.minDurationSec / 60)}m, >=${profile.minViews} views, nao usadas)`)
   if (!pool.length) throw new Error('mineracao sem live elegivel')
-  const top = pool.slice(0, 25).map((e) => ({ id: e.id, title: e.title, channel: e.channel || e.uploader, views: e.view_count, min: Math.round(e.duration / 60) }))
+  const limit = Number(opt('--pool') || 25)
+  const perChannel = new Map()
+  const diverse = []
+  for (const e of pool) {
+    const ch = (e.channel || e.uploader || e.id).toLowerCase()
+    const n = perChannel.get(ch) || 0
+    if (n < 2) { diverse.push(e); perChannel.set(ch, n + 1) }
+    if (diverse.length >= limit) break
+  }
+  const top = (diverse.length ? diverse : pool.slice(0, limit)).map((e) => ({ id: e.id, title: e.title, channel: e.channel || e.uploader, views: e.view_count, min: Math.round(e.duration / 60) }))
   const extraRules = profile.nicheRules ? ` ${profile.nicheRules}` : ''
+  const maxPick = Math.max(5, Number(opt('--tries') || 6))
   const pick = await llm(`Voce escolhe lives para o canal "${profile.name}" (cortes comentados sobre ${profile.topic} em ${profile.language}). Responda JSON.`,
-    `Candidatos:\n${JSON.stringify(top)}\n\nRegras: somente live de conteudo real de ${profile.topic} (nao trailer, nao react de trailer, nao noticia, nao outro jogo/tema), falada em ${profile.language} (outros idiomas = EXCLUIR, mesmo com muitas views).${extraRules} Ordene da melhor para a pior pela chance de render cortes engracados/virais (views altas ajudam). JSON: {"ranked":[{"id":"...","why":"..."}]} com no maximo 5.`)
+    `Candidatos:\n${JSON.stringify(top)}\n\nRegras: somente live de conteudo real de ${profile.topic} (nao trailer, nao react de trailer, nao noticia, nao outro jogo/tema), falada em ${profile.language} (outros idiomas = EXCLUIR, mesmo com muitas views).${extraRules} Diversifique os canais/streamers (evite repetir sempre o mesmo criador). Ordene da melhor para a pior pela chance de render cortes engracados/virais (views altas ajudam). JSON: {"ranked":[{"id":"...","why":"..."}]} com no maximo ${maxPick}.`)
   const ranked = (pick.ranked || []).filter((r) => seen.has(r.id))
   if (!ranked.length) throw new Error(`nenhuma live de ${profile.topic} em ${profile.language} aprovada na mineracao`)
   log('  escolhidas:', ranked.map((r) => `${r.id} (${seen.get(r.id).title?.slice(0, 50)})`).join(' | '))
@@ -192,8 +210,8 @@ async function build(live, profile, state) {
   if (/^pt/i.test(profile.language) && !cj.subs) throw new Error(`live ${live.id} sem legenda automatica em portugues (provavelmente outro idioma)`)
   const usedRanges = state.used[live.id]?.ranges || []
   const cands = cj.cand.filter((c) => !usedRanges.some(([a, b]) => c.start < b && c.end > a)).slice(0, 15)
-  const choice = await llm(`Voce e editor do canal "${profile.name}" (cortes comentados sobre ${profile.topic}). Responda JSON.`,
-    `Live: "${cj.title}" de ${cj.channel} (${Math.round(cj.duration / 60)} min).\nJanelas candidatas (inicio/fim em segundos, score de audiencia, texto da legenda automatica):\n${JSON.stringify(cands.map((c) => ({ start: c.start, end: c.end, score: c.score, text: c.text })))}\n\nEscolha UM momento que se entende sozinho (sem contexto), engracado ou surpreendente, sem spoiler de final de historia nem cinematica longa. Defina inicio e fim (45 a 70 s, pode estender a janela para antes/depois). Titulo curto em ${profile.language} (max 45 caracteres, sem mentir). JSON: {"start":n,"end":n,"title":"...","slug":"palavra_curta","why":"..."}`)
+  const choice = await llm(`Voce e editor viral do canal "${profile.name}" (cortes comentados de alto impacto sobre ${profile.topic}). Responda JSON.`,
+    `Live: "${cj.title}" de ${cj.channel} (${Math.round(cj.duration / 60)} min).\nJanelas candidatas (inicio/fim em segundos, score de audiencia, texto da legenda automatica):\n${JSON.stringify(cands.map((c) => ({ start: c.start, end: c.end, score: c.score, heat: +c.heat.toFixed(2), peaks: c.peaks, text: c.text })))}\n\nEscolha UM momento REALMENTE IMPACTANTE e VIRAL de GAMEPLAY de ${profile.topic} — priorize perseguicoes policiais, explosoes, acidentes absurdos, sustos, bugs bizarros, falhas hilarias ou reacoes explosivas com score/heat/peaks altos (EVITE minigames mornos, cutscenes paradas, dialogos lentos ou conversa com chat). O trecho precisa prender atencao nos 3 primeiros segundos e se entender sozinho. Defina inicio e fim (45 a 70 s, pode estender a janela para antes/depois). Titulo curto e chamativo em ${profile.language} (max 45 caracteres, sem mentir). JSON: {"start":n,"end":n,"title":"...","slug":"palavra_curta","why":"..."}`)
   const start = Math.max(0, Math.round(choice.start)), end = Math.round(Math.min(cj.duration, Math.max(choice.end, start + 45), start + 75))
   const slug = String(choice.slug || 'corte').toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 24)
   const name = `auto_${slug}`
@@ -208,8 +226,10 @@ async function build(live, profile, state) {
   const voiceHint = profile.voiceEngine === 'eleven'
     ? 'com marcacao de emocao do ElevenLabs no inicio de cada uma ([excited]); sem [laughs];'
     : 'sem marcacoes entre colchetes;'
-  const script = await llm(`Voce escreve a narracao do canal "${profile.name}": um narrador jovem e animado em ${profile.language} que COMENTA o corte (isso e o que torna o video original). Responda JSON.`,
-    `Live de ${cj.channel}, titulo do corte: "${choice.title}". Duracao ${dur}s. Fala do streamer com tempo (s, palavra):\n${JSON.stringify(words)}\n\nEscreva 3 falas curtas em ${profile.language} (cada uma 14 a 30 palavras), ${voiceHint} sem inventar fatos que nao estao na fala:\n- intro: gancho que conta do que se trata sem entregar o final;\n- pause: comentario no meio, antes do momento principal; diga em que segundo pausar (entre 35% e 65% do corte, num fim de frase do streamer);\n- outro: reacao ao desfecho + pergunta para comentar.\nJSON: {"intro":"...","pause_at":n,"pause":"...","outro":"...","caption":"legenda do post (2 linhas, emojis ok, credite ${credit})","hashtags":${JSON.stringify(profile.hashtags)}}`)
+  const previewSheet = join(DIR, 'out', `cut_${name}_quadros.png`)
+  const previewImg = existsSync(previewSheet) ? [readFileSync(previewSheet).toString('base64')] : []
+  const script = await llm(`Voce escreve a narracao viral do canal "${profile.name}": um narrador jovem, energico e direto em ${profile.language} que cria retencao nos 3 primeiros segundos e comenta o que aparece na tela. Responda JSON.`,
+    `Live de ${cj.channel}, titulo do corte: "${choice.title}". Duracao ${dur}s.\nA imagem anexa e a prancha de quadros do corte (camera do streamer em cima, cena do jogo embaixo). Descreva acoes, veiculos, personagens e reacoes CONCRETAS que voce ve nos quadros e na fala — NUNCA use frases vagas como "momento imperdivel", "que doideira", "vibe" ou "olha a treta" sem explicar o fato especifico da tela.\nFala do streamer com tempo (s, palavra):\n${JSON.stringify(words)}\n\nEscreva 3 falas curtas e impactantes em ${profile.language} (cada uma 14 a 28 palavras), ${voiceHint} sem inventar fatos que nao estao na imagem nem na fala:\n- intro: gancho forte de retencao nos primeiros 3s mostrando a tensao/acao concreta da tela sem entregar o desfecho;\n- pause: comentario energico no meio sobre o detalhe visual ou erro/virada concreta antes do climax; diga em que segundo pausar (entre 35% e 65% do corte, num fim de frase do streamer);\n- outro: reacao forte ao desfecho concreto + pergunta direta/provocativa para gerar comentarios.\nJSON: {"intro":"...","pause_at":n,"pause":"...","outro":"...","caption":"legenda do post (2 linhas, gancho forte + pergunta, emojis ok, credite ${credit})","hashtags":${JSON.stringify(profile.hashtags)}}`, previewImg)
   const at = Math.min(Math.max(Number(script.pause_at) || dur / 2, dur * 0.3), dur * 0.7)
   const plan = {
     voice: profile.voiceId, engine: profile.voiceEngine, stability: 0.5, seed: 4242, blur: 5, cam,
@@ -276,19 +296,35 @@ async function run() {
   const { state, saveState } = loadState(profile.slug)
   const lives = opt('--url') ? [{ id: (opt('--url').match(/(?:v=|youtu\.be\/|live\/)([\w-]{11})/) || [])[1], title: '(manual)' }] : await mine(profile, state)
   let last
-  for (const live of lives.slice(0, 3)) {
+  for (const live of lives.slice(0, Number(opt('--tries') || 3))) {
     try {
       const b = await build(live, profile, state)
       const rep = await audit(b, profile)
       state.used[live.id] = { ranges: [...(state.used[live.id]?.ranges || []), [b.start, b.end]], at: new Date().toISOString() }
       saveState()
-      if (!rep.ok) { last = `auditoria reprovou ${basename(b.out)}: ${rep.fails.join('; ')}`; log('  NAO POSTADO.'); continue }
+      if (!rep.ok) {
+        const reason = rep.fails.join('; ')
+        if (/nao e|não é de GTA|outro jogo|outro idioma/i.test(reason)) {
+          state.used[live.id].skip = 'tema_ou_idioma'
+          saveState()
+        }
+        last = `auditoria reprovou ${basename(b.out)}: ${reason}`
+        log('  NAO POSTADO.')
+        continue
+      }
       if (flag('--dry')) { log(`AUTO_OK (ensaio, nao postado) ${b.out}`); return }
       const postId = await post(b, profile, accountsPayload)
       state.posts.push({ postId, live: live.id, file: basename(b.out), title: b.choice.title, networks, at: new Date().toISOString() }); saveState()
       log(`@@progress 5/5\nAUTO_OK postado postId=${postId} ${b.out}`)
       return
-    } catch (e) { last = e.message; log('  falha:', e.message) }
+    } catch (e) {
+      last = e.message
+      if (/Sign in to confirm your age|sem legenda automatica/i.test(last)) {
+        state.used[live.id] = { ...(state.used[live.id] || { ranges: [] }), skip: /age/i.test(last) ? 'idade' : 'sem_legenda', at: new Date().toISOString() }
+        saveState()
+      }
+      log('  falha:', e.message)
+    }
   }
   throw new Error(last || 'nada produzido')
 }

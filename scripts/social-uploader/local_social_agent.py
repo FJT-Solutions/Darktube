@@ -2096,12 +2096,22 @@ def _complete_youtube_studio_wizard(
     # 3. Audiencia: Nao e conteudo para criancas
     not_kids = scope.locator('tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]').first
     if not_kids.count() > 0:
-        not_kids.scroll_into_view_if_needed()
+        try:
+            not_kids.evaluate("el => el.scrollIntoView({ block: 'center', inline: 'nearest' })")
+            page.wait_for_timeout(300)
+        except Exception:
+            try:
+                not_kids.scroll_into_view_if_needed()
+            except Exception:
+                pass
         if not_kids.get_attribute("aria-checked") != "true":
-            not_kids.click(timeout=10000)
+            try:
+                not_kids.click(timeout=5000, force=True)
+            except Exception:
+                pass
             page.wait_for_timeout(500)
         if not_kids.get_attribute("aria-checked") != "true":
-            not_kids.evaluate("el => el.click()")
+            not_kids.evaluate("el => { const t = el.querySelector('#radioContainer') || el; t.click(); }")
             page.wait_for_timeout(400)
         steps.append("marcou VIDEO_MADE_FOR_KIDS_NOT_MFK")
 

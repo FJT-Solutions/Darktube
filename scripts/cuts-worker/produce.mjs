@@ -34,7 +34,7 @@ export function loadAccount(id) {
   return { id, wordsPerCaption: 3, captionColor: 'FFE600', ...all[id] }
 }
 
-export async function whisperWords(video) {
+export async function whisperWords(video, opts = {}) {
   const key = process.env.OPENAI_API_KEY
   if (!key) throw new Error('OPENAI_API_KEY ausente')
   const mp3 = join(DIR, `w_${Date.now()}.mp3`)
@@ -42,6 +42,8 @@ export async function whisperWords(video) {
   const fd = new FormData()
   fd.append('file', new Blob([readFileSync(mp3)]), 'a.mp3')
   fd.append('model', 'whisper-1')
+  if (opts.language) fd.append('language', opts.language)
+  if (opts.prompt) fd.append('prompt', String(opts.prompt).slice(0, 800))
   fd.append('response_format', 'verbose_json')
   fd.append('timestamp_granularities[]', 'word')
   const r = await fetch('https://api.openai.com/v1/audio/transcriptions', { method: 'POST', headers: { authorization: `Bearer ${key}` }, body: fd })

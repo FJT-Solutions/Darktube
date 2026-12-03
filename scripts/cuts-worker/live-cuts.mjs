@@ -16,7 +16,13 @@ import { whisperWords, buildAss } from './produce.mjs'
 const here = dirname(fileURLToPath(import.meta.url))
 const DIR = process.env.CUTS_DIR || join(homedir(), 'darktube-cuts')
 const FFMPEG = process.env.FFMPEG_CMD || 'ffmpeg'
-const YTDLP = ['python', '-m', 'yt_dlp']
+const COOKIES_FILE = [process.env.YTDLP_COOKIES, join(DIR, 'cookies.txt')].find((p) => p && existsSync(p))
+const COOKIES_BROWSER = process.env.YTDLP_COOKIES_BROWSER || (!COOKIES_FILE && existsSync(join(process.env.LOCALAPPDATA || '', 'Vivaldi', 'User Data')) ? 'vivaldi' : '')
+const YTDLP = [
+  'python', '-m', 'yt_dlp',
+  '--js-runtimes', `node:${process.execPath}`,
+  ...(COOKIES_FILE ? ['--cookies', COOKIES_FILE] : COOKIES_BROWSER ? ['--cookies-from-browser', COOKIES_BROWSER] : []),
+]
 const vid = (url) => (url.match(/(?:v=|youtu\.be\/)([\w-]{11})/) || [])[1] || url
 
 const sh = (cmd, args, opts = {}) => new Promise((res, rej) => {
@@ -163,7 +169,10 @@ async function make(url, start, end, title, credit, name) {
   console.log('  rosto:', JSON.stringify(f))
   console.log('@@progress 2/4')
   console.log('[3/4] legenda palavra a palavra (Whisper)')
-  const words = await whisperWords(raw)
+  const words = await whisperWords(raw, {
+    language: 'pt',
+    prompt: `Gameplay comentada em português do Brasil. Título: ${title}. Termos comuns: GTA 6, Vice City, Leonida, sinuca, listradas, polícia, carro, moto, fuga.`,
+  })
   const dur = end - start
   const acc = { id: 'default', wordsPerCaption: 3, captionColor: 'FFE600' }
   // captions sit on the cam/game divider; title card for the first 3.5 s at the top of the game area
