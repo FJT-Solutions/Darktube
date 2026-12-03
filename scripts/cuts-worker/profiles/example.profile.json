@@ -1,0 +1,22 @@
+{
+  "name": "Meu Canal de Cortes",
+  "slug": "meu_canal",
+  "topic": "Nome do Jogo ou Assunto",
+  "language": "pt-BR",
+  "voiceEngine": "eleven",
+  "voiceId": "VOICE_ID_AQUI",
+  "minViews": 30000,
+  "minDurationSec": 3600,
+  "minScore": 80,
+  "queries": [
+    "ytsearch40:Nome do Jogo live",
+    "ytsearch40:Nome do Jogo ao vivo"
+  ],
+  "hashtags": ["#cortes", "#shorts"],
+  "accountMap": {
+    "youtube": ["ID_OU_NOME_DA_CONTA_YOUTUBE"],
+    "facebook": ["default"],
+    "tiktok": ["default"]
+  },
+  "facebookPageId": "ID_DA_PAGINA_FACEBOOK"
+}

@@ -2014,6 +2014,269 @@ def execute_instagram_archive_job(
     return {"ok": False, "dryRun": dry_run, "needsLogin": needs_login, "error": str(err_msg)}
 
 
+def _sanitize_youtube_text(raw: str, max_len: int) -> str:
+    """Remove colchetes angulares (< e >, bloqueados pelo YouTube Studio) e respeita o limite de caracteres."""
+    cleaned = re.sub(r"[<>]", "", str(raw or "")).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip()
+    return cleaned
+
+
+def _complete_youtube_studio_wizard(
+    page: Any,
+    payload: Dict[str, Any],
+    dry_run: bool,
+    steps: List[str],
+) -> Dict[str, Any]:
+    """
+    Preenche Titulo, Descricao, 'Nao e conteudo para criancas', avanca ate Visibilidade,
+    marca 'Publico' (PUBLIC), aguarda o envio chegar a 100%, clica em Publicar e confirma o fechamento/modal.
+    Funciona tanto para upload novo quanto para concluir um Rascunho aberto no YouTube Studio.
+    """
+    raw_caption = str(payload.get("description") or payload.get("caption") or "").strip()
+    raw_title = str(payload.get("title") or "").strip()
+    if not raw_title or raw_title.lower() in ("dark clip", "corte"):
+        first_line = raw_caption.splitlines()[0].strip() if raw_caption else "Shorts"
+        raw_title = first_line or "Shorts"
+
+    yt_title = _sanitize_youtube_text(raw_title, 100)
+    if "#short" not in yt_title.lower() and len(yt_title) <= 91:
+        yt_title = _sanitize_youtube_text(f"{yt_title} #shorts", 100)
+    yt_desc = _sanitize_youtube_text(raw_caption, 4900)
+
+    # Aguarda o formulario de detalhes do YouTube Studio abrir
+    page.wait_for_selector("#title-textarea #textbox", timeout=30000)
+    dlg = page.locator("ytcp-uploads-dialog").first
+    scope = dlg if (dlg.count() > 0 and dlg.is_visible()) else page
+
+    # 1. Titulo (substitui o nome temporario social_job_... do arquivo)
+    title_box = scope.locator("#title-textarea #textbox").first
+    title_box.wait_for(state="visible", timeout=20000)
+    title_box.scroll_into_view_if_needed()
+    title_box.click(timeout=10000)
+    page.wait_for_timeout(250)
+    page.keyboard.press("Control+A")
+    page.keyboard.press("Backspace")
+    page.wait_for_timeout(200)
+    if title_box.inner_text().strip():
+        title_box.evaluate(
+            "el => { el.textContent = ''; el.dispatchEvent(new InputEvent('input', { bubbles: true })); }"
+        )
+        page.wait_for_timeout(200)
+    page.keyboard.insert_text(yt_title)
+    page.wait_for_timeout(400)
+    current_title_val = title_box.inner_text().strip()
+    if not current_title_val or current_title_val.lower().startswith("social job"):
+        title_box.evaluate(
+            "(el, val) => { el.textContent = val; el.dispatchEvent(new InputEvent('input', { bubbles: true })); }",
+            yt_title,
+        )
+        page.wait_for_timeout(400)
+    steps.append(f"titulo preenchido no YouTube Studio: {yt_title[:70]}")
+
+    # 2. Descricao
+    if yt_desc:
+        desc_box = scope.locator("#description-textarea #textbox").first
+        if desc_box.count() > 0:
+            desc_box.scroll_into_view_if_needed()
+            desc_box.click(timeout=10000)
+            page.wait_for_timeout(250)
+            page.keyboard.press("Control+A")
+            page.keyboard.press("Backspace")
+            page.wait_for_timeout(200)
+            if desc_box.inner_text().strip():
+                desc_box.evaluate(
+                    "el => { el.textContent = ''; el.dispatchEvent(new InputEvent('input', { bubbles: true })); }"
+                )
+                page.wait_for_timeout(200)
+            page.keyboard.insert_text(yt_desc)
+            page.wait_for_timeout(400)
+            steps.append("descricao preenchida no YouTube Studio")
+
+    # 3. Audiencia: Nao e conteudo para criancas
+    not_kids = scope.locator('tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]').first
+    if not_kids.count() > 0:
+        not_kids.scroll_into_view_if_needed()
+        if not_kids.get_attribute("aria-checked") != "true":
+            not_kids.click(timeout=10000)
+            page.wait_for_timeout(500)
+        if not_kids.get_attribute("aria-checked") != "true":
+            not_kids.evaluate("el => el.click()")
+            page.wait_for_timeout(400)
+        steps.append("marcou VIDEO_MADE_FOR_KIDS_NOT_MFK")
+
+    # Captura link do Short no card lateral se ja disponivel
+    short_url = ""
+    link_loc = scope.locator('a[href*="youtube.com/shorts/"], a[href*="youtu.be/"]').first
+    if link_loc.count() > 0:
+        try:
+            short_url = (link_loc.get_attribute("href") or "").strip()
+        except Exception:
+            pass
+
+    if dry_run:
+        steps.append("TRAVA DE ENSAIO ATIVA: botao final 'Publicar/Salvar' no YouTube Studio nao foi clicado")
+        return {"ok": True, "dryRun": True, "ready": True, "publishedUrl": short_url or None}
+
+    # 4. Avanca pelas etapas (Elementos / Monetizacao / Verificacoes) ate chegar em Visibilidade
+    privacy_raw = str(payload.get("privacy") or "public").strip().lower()
+    vis_name = {
+        "private": "PRIVATE",
+        "privado": "PRIVATE",
+        "unlisted": "UNLISTED",
+        "nao_listado": "UNLISTED",
+        "não listado": "UNLISTED",
+    }.get(privacy_raw, "PUBLIC")
+    vis_radio = scope.locator(
+        f'tp-yt-paper-radio-button[name="{vis_name}"], tp-yt-paper-radio-button#{vis_name.lower()}-radio-button'
+    ).first
+
+    for step_idx in range(6):
+        if vis_radio.count() > 0 and vis_radio.is_visible():
+            break
+        nxt = scope.locator("#next-button").first
+        if nxt.count() == 0 or not nxt.is_visible():
+            page.wait_for_timeout(1000)
+            continue
+        for _ in range(15):
+            if nxt.get_attribute("disabled") is None and nxt.get_attribute("aria-disabled") != "true":
+                break
+            page.wait_for_timeout(1000)
+        nxt.click(timeout=10000)
+        steps.append(f"clicou em Avancar no YouTube Studio ({step_idx + 1})")
+        page.wait_for_timeout(1500)
+
+    # 5. Seleciona obrigatoriamente a visibilidade (PUBLIC por padrao) para nao salvar como Rascunho
+    if vis_radio.count() == 0 or not vis_radio.is_visible():
+        shot = SESSIONS_DIR / "yt_debug_visibility.png"
+        page.screenshot(path=str(shot), full_page=True)
+        return {
+            "ok": False,
+            "dryRun": False,
+            "error": f"Etapa de Visibilidade ('{vis_name}') nao encontrada no YouTube Studio; print em {shot}",
+        }
+
+    vis_radio.scroll_into_view_if_needed()
+    if vis_radio.get_attribute("aria-checked") != "true":
+        vis_radio.click(timeout=10000)
+        page.wait_for_timeout(600)
+    if vis_radio.get_attribute("aria-checked") != "true":
+        vis_radio.evaluate("el => el.click()")
+        page.wait_for_timeout(600)
+    if vis_radio.get_attribute("aria-checked") != "true":
+        shot = SESSIONS_DIR / "yt_debug_visibility_check.png"
+        page.screenshot(path=str(shot), full_page=True)
+        return {
+            "ok": False,
+            "dryRun": False,
+            "error": f"Nao consegui selecionar a visibilidade '{vis_name}' no YouTube Studio; print em {shot}",
+        }
+    steps.append(f"visibilidade selecionada no YouTube Studio: {vis_name}")
+
+    # 6. Aguarda transferencia de bytes (Enviando XX%) terminar e #done-button ficar habilitado
+    done_btn = scope.locator("#done-button").first
+    if done_btn.count() == 0:
+        return {"ok": False, "dryRun": False, "error": "Botao '#done-button' nao encontrado no YouTube Studio."}
+
+    waited_ms = 0
+    max_upload_ms = 300000
+    while waited_ms < max_upload_ms:
+        prog_text = ""
+        prog_loc = page.locator("ytcp-video-upload-progress, .progress-label").first
+        if prog_loc.count() > 0:
+            try:
+                prog_text = (prog_loc.inner_text() or "").strip().lower()
+            except Exception:
+                prog_text = ""
+        still_uploading_bytes = bool(re.search(r"(enviando|uploading|a carregar)\s+\d+\s*%", prog_text))
+        btn_disabled = (
+            done_btn.get_attribute("disabled") is not None
+            or done_btn.get_attribute("aria-disabled") == "true"
+        )
+        if not still_uploading_bytes and not btn_disabled:
+            break
+        page.wait_for_timeout(2500)
+        waited_ms += 2500
+
+    if waited_ms > 0:
+        steps.append(f"aguardou {waited_ms // 1000}s envio/habilitacao do botao Publicar no YouTube")
+    if done_btn.get_attribute("disabled") is not None or done_btn.get_attribute("aria-disabled") == "true":
+        shot = SESSIONS_DIR / "yt_debug_done_disabled.png"
+        page.screenshot(path=str(shot), full_page=True)
+        return {
+            "ok": False,
+            "dryRun": False,
+            "error": f"Botao Publicar (#done-button) continuou desabilitado apos {waited_ms // 1000}s; print em {shot}",
+        }
+
+    if not short_url and link_loc.count() > 0:
+        try:
+            short_url = (link_loc.get_attribute("href") or "").strip()
+        except Exception:
+            pass
+
+    # 7. Clica em Publicar e aguarda confirmacao real (modal de publicado/processando ou fechamento do wizard)
+    done_btn.click(timeout=15000)
+    steps.append("clicou em Publicar (#done-button) no YouTube Studio (LIVE)")
+
+    published_confirmed = False
+    for _ in range(30):
+        page.wait_for_timeout(1500)
+        confirm_anyway = page.locator(
+            "ytcp-confirmation-dialog #confirm-button, ytcp-dialog #secondary-action-button"
+        ).first
+        if confirm_anyway.count() > 0 and confirm_anyway.is_visible():
+            try:
+                confirm_anyway.click(timeout=3000)
+                steps.append("confirmou aviso secundario de verificacao no YouTube Studio")
+                page.wait_for_timeout(1500)
+            except Exception:
+                pass
+
+        share_or_proc = page.locator(
+            "ytcp-video-share-dialog, ytcp-uploads-still-processing-dialog, "
+            'tp-yt-paper-dialog:has-text("Vídeo publicado"), tp-yt-paper-dialog:has-text("Video published"), '
+            'tp-yt-paper-dialog:has-text("Ainda processando"), tp-yt-paper-dialog:has-text("Still processing")'
+        ).first
+        if share_or_proc.count() > 0 and share_or_proc.is_visible():
+            if not short_url:
+                s_link = share_or_proc.locator('a[href*="youtube.com/shorts/"], a[href*="youtu.be/"]').first
+                if s_link.count() > 0:
+                    try:
+                        short_url = (s_link.get_attribute("href") or "").strip()
+                    except Exception:
+                        pass
+            published_confirmed = True
+            close_btn = share_or_proc.locator(
+                '#close-button, button[aria-label*="Fechar" i], button[aria-label*="Close" i]'
+            ).first
+            if close_btn.count() > 0 and close_btn.is_visible():
+                try:
+                    close_btn.click(timeout=3000)
+                except Exception:
+                    pass
+            break
+
+        up_dialogs = page.locator("ytcp-uploads-dialog")
+        if up_dialogs.count() == 0 or not up_dialogs.first.is_visible():
+            published_confirmed = True
+            break
+
+    if not published_confirmed:
+        shot = SESSIONS_DIR / "yt_debug_not_confirmed.png"
+        page.screenshot(path=str(shot), full_page=True)
+        return {
+            "ok": False,
+            "dryRun": False,
+            "error": f"YouTube Studio nao confirmou a publicacao apos clicar em Publicar; print em {shot}",
+        }
+
+    page.wait_for_timeout(2000)
+    final_url = short_url or page.url
+    steps.append(f"publicacao confirmada no YouTube Studio: {final_url}")
+    return {"ok": True, "dryRun": False, "publishedUrl": final_url}
+
+
 def _interact_browser_flow(
     page: Any,
     platform: str,
@@ -2049,7 +2312,20 @@ def _interact_browser_flow(
         if caption:
             cap_box = page.locator('div[contenteditable="true"]').first
             if cap_box.count() > 0:
-                cap_box.click()
+                # same as Facebook: right after the upload a modal/overlay can sit on the caption box
+                focused = False
+                for _ in range(12):
+                    try:
+                        cap_box.click(timeout=5000)
+                        focused = True
+                        break
+                    except Exception:
+                        page.keyboard.press("Escape")
+                        page.wait_for_timeout(2500)
+                if not focused:
+                    cap_box.scroll_into_view_if_needed()
+                    cap_box.evaluate("el => el.focus()")
+                    steps.append("caixa de legenda do TikTok coberta por overlay; foco aplicado direto")
                 page.keyboard.press("Control+A")
                 page.keyboard.press("Backspace")
                 page.keyboard.type(caption, delay=20)
@@ -2136,15 +2412,37 @@ def _interact_browser_flow(
                             "error": f"Pagina '{wanted_page}' nao foi selecionada (sem ID numerico e nome nao encontrado no seletor 'Postar em'): publicacao bloqueada para nao postar na pagina errada.",
                         }
         file_input = page.locator('input[type="file"][accept*="video"], input[type="file"]').first
-        if file_input.count() > 0 and video_file and video_file.exists():
-            file_input.set_input_files(str(video_file))
+        add_video = page.locator('div[role="button"]:has-text("Adicionar vídeo"), button:has-text("Adicionar vídeo"), div[role="button"]:has-text("Add video")').first
+        if video_file and video_file.exists():
+            if file_input.count() > 0:
+                file_input.set_input_files(str(video_file))
+            elif add_video.count() > 0:
+                # the current "Criar reel" composer only creates the file input after "Adicionar video" is clicked
+                with page.expect_file_chooser(timeout=15000) as fc:
+                    add_video.click()
+                fc.value.set_files(str(video_file))
+            else:
+                return {"ok": False, "dryRun": dry_run, "error": "Campo de video nao encontrado no Facebook (nem input nem 'Adicionar video')."}
             steps.append(f"video injetado no Facebook Reels Composer ({video_file.name})")
             page.wait_for_timeout(4000)
 
         if caption:
             cap_box = page.locator('div[role="textbox"][contenteditable="true"], div[contenteditable="true"]').first
             if cap_box.count() > 0:
-                cap_box.click()
+                # Right after a big upload the composer keeps an overlay on top of the caption box
+                # ("subtree intercepts pointer events"); retry the click, then fall back to focusing the box directly.
+                focused = False
+                for _ in range(12):
+                    try:
+                        cap_box.click(timeout=5000)
+                        focused = True
+                        break
+                    except Exception:
+                        page.wait_for_timeout(2500)
+                if not focused:
+                    cap_box.scroll_into_view_if_needed()
+                    cap_box.evaluate("el => el.focus()")
+                    steps.append("caixa de legenda do Facebook coberta por overlay; foco aplicado direto")
                 page.keyboard.press("Control+A")
                 page.keyboard.press("Backspace")
                 page.keyboard.type(caption, delay=15)
@@ -2154,9 +2452,23 @@ def _interact_browser_flow(
             steps.append("TRAVA DE ENSAIO ATIVA: botao final 'Compartilhar/Publicar' no Facebook nao foi clicado")
             return {"ok": True, "dryRun": True, "ready": True}
 
+        def wait_enabled(btn, max_ms=240000):
+            # Facebook keeps Avancar/Publicar aria-disabled while a large video is still uploading/processing
+            waited = 0
+            while waited < max_ms and btn.count() > 0 and btn.get_attribute("aria-disabled") == "true":
+                page.wait_for_timeout(3000)
+                waited += 3000
+            if waited:
+                steps.append(f"esperou {waited // 1000}s o Facebook processar o video")
+            if btn.count() > 0 and btn.get_attribute("aria-disabled") == "true":
+                shot = SESSIONS_DIR / "fb_debug_disabled.png"
+                page.screenshot(path=str(shot), full_page=True)
+                raise RuntimeError(f"botao do Facebook continuou desativado apos {waited // 1000}s; print em {shot}")
+
         for idx in range(2):
             next_btn = page.locator('button:has-text("Avançar"), div[role="button"]:has-text("Avançar")').last
             if next_btn.count() > 0 and next_btn.is_visible():
+                wait_enabled(next_btn)
                 next_btn.click()
                 steps.append(f"clicou em Avancar ({idx + 1}/2)")
                 page.wait_for_timeout(3000)
@@ -2164,6 +2476,7 @@ def _interact_browser_flow(
         share_btn = page.locator('div[role="button"]:has-text("Compartilhar"), button:has-text("Compartilhar"), button:has-text("Publicar")').last
         if share_btn.count() == 0:
             return {"ok": False, "dryRun": False, "error": "Botao 'Compartilhar' nao encontrado no Facebook."}
+        wait_enabled(share_btn)
         share_btn.click()
         page.wait_for_timeout(5000)
         steps.append("clicou em Compartilhar no Facebook (LIVE)")
@@ -2174,37 +2487,32 @@ def _interact_browser_flow(
         if create_btn.count() > 0:
             create_btn.click()
             steps.append("clicou em Criar no YouTube Studio")
-            page.wait_for_timeout(1000)
-            upload_opt = page.locator('tp-yt-paper-item:has-text("Enviar vídeos"), tp-yt-paper-item:has-text("Upload videos")').first
+            page.wait_for_timeout(1200)
+            upload_opt = page.locator('tp-yt-paper-item:has-text("Enviar vídeos"), tp-yt-paper-item:has-text("Upload videos"), ytcp-text-menu tp-yt-paper-item:first-child').first
             if upload_opt.count() > 0:
                 upload_opt.click()
-                page.wait_for_timeout(1000)
+                page.wait_for_timeout(1500)
 
         file_input = page.locator('input[type="file"]').first
-        if file_input.count() > 0 and video_file and video_file.exists():
-            file_input.set_input_files(str(video_file))
+        select_files_btn = page.locator('#select-files-button, ytcp-uploads-file-picker button').first
+        if video_file and video_file.exists():
+            if file_input.count() > 0:
+                file_input.set_input_files(str(video_file))
+            elif select_files_btn.count() > 0:
+                with page.expect_file_chooser(timeout=15000) as fc:
+                    select_files_btn.click()
+                fc.value.set_files(str(video_file))
+            else:
+                return {"ok": False, "dryRun": dry_run, "error": "Input de upload nao encontrado no YouTube Studio."}
             steps.append(f"video injetado no YouTube Studio ({video_file.name})")
-            page.wait_for_timeout(4000)
+            page.wait_for_timeout(3500)
+        elif not dry_run:
+            return {"ok": False, "dryRun": False, "error": "Arquivo de video local ausente para upload no YouTube Studio."}
+        else:
+            steps.append("TRAVA DE ENSAIO ATIVA: tela do YouTube Studio validada sem arquivo local")
+            return {"ok": True, "dryRun": True, "ready": file_input.count() > 0 or create_btn.count() > 0}
 
-        if dry_run:
-            steps.append("TRAVA DE ENSAIO ATIVA: botao final 'Publicar/Salvar' no YouTube Studio nao foi clicado")
-            return {"ok": True, "dryRun": True, "ready": True}
-
-        not_kids = page.locator('tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]').first
-        if not_kids.count() > 0:
-            not_kids.click()
-        for _ in range(3):
-            nxt = page.locator('#next-button').first
-            if nxt.count() > 0:
-                nxt.click()
-                page.wait_for_timeout(1200)
-        done_btn = page.locator('#done-button').first
-        if done_btn.count() == 0:
-            return {"ok": False, "dryRun": False, "error": "Botao '#done-button' nao encontrado no YouTube Studio."}
-        done_btn.click()
-        page.wait_for_timeout(4000)
-        steps.append("clicou em Publicar no YouTube Studio (LIVE)")
-        return {"ok": True, "dryRun": False, "publishedUrl": page.url}
+        return _complete_youtube_studio_wizard(page=page, payload=payload, dry_run=dry_run, steps=steps)
 
     # Acoes de archive / set_privacy no navegador (TikTok, Facebook, YouTube)
     if action in ("archive", "set_privacy"):
@@ -2804,9 +3112,15 @@ def run_cycle(
                 "dryRun": False if is_connect else dry_run,
             },
         )
+        step_tail = ((outcome.get("result") or {}).get("steps") or outcome.get("steps") or [])[-8:]
         print(
             f"[local-agent] Job {job_id} (@{acc_id}) finalizado: "
             f"ok={outcome.get('ok')} dryRun={False if is_connect else dry_run} precisaLogin={bool(outcome.get('needsLogin'))}"
+            + (
+                f" url={outcome.get('publishedUrl') or '-'}"
+                if outcome.get("ok")
+                else f" erro={str(outcome.get('error') or '')[:600]!r} passos={step_tail}"
+            )
         )
         processed += 1
 
