@@ -1024,23 +1024,37 @@ function ProjectView({
   const [selectedAudioFile, setSelectedAudioFile] = useState<File | null>(null)
   const [audioLipsync, setAudioLipsync] = useState<boolean>(false)
 
+  const [voiceMode, setVoiceMode] = useState<"native" | "changer" | "external">("external")
+  const [changerVoiceId, setChangerVoiceId] = useState("")
+  const [elevenState, setElevenState] = useState<{ connected: boolean; voices: { id: string; name: string }[] } | null>(null)
+
+  useEffect(() => {
+    if (voiceMode !== "changer" || elevenState) return
+    fetch("/api/studio-3d/voices", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d) => setElevenState({ connected: !!d?.elevenlabsConnected, voices: Array.isArray(d?.elevenlabsVoices) ? d.elevenlabsVoices : [] }))
+      .catch(() => setElevenState({ connected: false, voices: [] }))
+  }, [voiceMode, elevenState])
+
+  const canApplyVoice =
+    voiceMode === "external" ? !!selectedAudioFile : voiceMode === "changer" ? !!changerVoiceId : true
+
   const handleReplaceAudio = async () => {
-    if (!selectedAudioFile || !project.id) return
+    if (!canApplyVoice || !project.id) return
     setBusy("audio_replace")
     try {
       const fd = new FormData()
-      fd.append("audio", selectedAudioFile)
+      if (voiceMode === "external" && selectedAudioFile) fd.append("audio", selectedAudioFile)
+      fd.append("voiceMode", voiceMode)
+      if (voiceMode === "changer") fd.append("voiceId", changerVoiceId)
       fd.append("lipsync", String(audioLipsync))
       const res = await replaceFlowAudioAction(project.id, fd)
       if (!res.success) {
         toast.error(res.error || "Falha ao processar a substituição de áudio.")
         return
       }
-      toast.success(
-        res.lipsyncApplied
-          ? "Nova voz aplicada com Lip-Sync e legendas Whisper gravadas!"
-          : "Nova voz aplicada com legendas Whisper gravadas com sucesso!"
-      )
+      if (res.mouthSync === "none") toast.warning(res.notice)
+      else toast.success(res.notice)
       setSelectedAudioFile(null)
       await refreshProject()
     } catch (err: any) {
@@ -2226,12 +2240,48 @@ function ProjectView({
             <div className="mt-4 pt-4 border-t border-border/60 space-y-3 min-w-0">
               <div>
                 <p className="text-sm font-medium flex items-center gap-1.5">
-                  <Mic className="h-4 w-4 text-primary shrink-0" /> Substituir Voz por Áudio Externo / Gravação
+                  <Mic className="h-4 w-4 text-primary shrink-0" /> Voz do vídeo
                 </p>
                 <p className="text-xs text-muted-foreground">
-                  Envie um arquivo de áudio (.webm, .mp3, .wav, .m4a). O DarkTube corta o silêncio inicial, remonta sobre os takes limpos e queima as novas legendas Whisper.
+                  Escolha de onde vem a voz. Em todos os modos o DarkTube remonta sobre os takes limpos e queima as legendas Whisper.
                 </p>
               </div>
+
+              <div className="grid gap-2 sm:grid-cols-3">
+                {([
+                  { id: "native", title: "Voz do vídeo (Omni)", desc: "Mantém a voz que o gerador já criou. A boca já está sincronizada." },
+                  { id: "changer", title: "Trocar timbre por API", desc: "ElevenLabs Voice Changer: outra voz, mesmo ritmo, boca sincronizada. Usa a sua chave ElevenLabs." },
+                  { id: "external", title: "Áudio externo", desc: "Envie um arquivo de voz. A boca NÃO acompanha a nova voz." },
+                ] as const).map((m) => (
+                  <label key={m.id} className={cn("cursor-pointer rounded-md border p-2 text-xs", voiceMode === m.id && "border-primary bg-primary/5")}>
+                    <span className="flex items-center gap-1.5 text-sm font-medium">
+                      <input type="radio" name="voice_mode" checked={voiceMode === m.id} onChange={() => setVoiceMode(m.id)} />
+                      {m.title}
+                    </span>
+                    <span className="mt-1 block text-muted-foreground">{m.desc}</span>
+                  </label>
+                ))}
+              </div>
+
+              {voiceMode === "changer" && (
+                <div className="space-y-1 text-xs">
+                  {elevenState && !elevenState.connected ? (
+                    <p className="text-destructive">Conecte sua chave da ElevenLabs em Credenciais para usar o Voice Changer.</p>
+                  ) : (
+                    <select
+                      className="w-full max-w-sm rounded-md border bg-background px-2 py-1.5 text-sm"
+                      value={changerVoiceId}
+                      onChange={(e) => setChangerVoiceId(e.target.value)}
+                    >
+                      <option value="">{elevenState ? "Escolha a voz de destino..." : "Carregando vozes..."}</option>
+                      {elevenState?.voices.map((v) => (
+                        <option key={v.id} value={v.id}>{v.name}</option>
+                      ))}
+                    </select>
+                  )}
+                  <p className="text-muted-foreground">O ritmo da nova voz é o da fala original do take. Para soar natural, peça fala calma e clara no prompt do take.</p>
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-3">
                 <input
@@ -2244,20 +2294,22 @@ function ProjectView({
                     if (f) setSelectedAudioFile(f)
                   }}
                 />
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="max-w-full"
-                  onClick={() => audioInputRef.current?.click()}
-                  disabled={busy === "audio_replace"}
-                >
-                  <Upload className="mr-1.5 h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate max-w-[220px] sm:max-w-xs">
-                    {selectedAudioFile ? selectedAudioFile.name : "Escolher arquivo de áudio..."}
-                  </span>
-                </Button>
+                {voiceMode === "external" && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="max-w-full"
+                    onClick={() => audioInputRef.current?.click()}
+                    disabled={busy === "audio_replace"}
+                  >
+                    <Upload className="mr-1.5 h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate max-w-[220px] sm:max-w-xs">
+                      {selectedAudioFile ? selectedAudioFile.name : "Escolher arquivo de áudio..."}
+                    </span>
+                  </Button>
+                )}
 
-                {selectedAudioFile && (
+                {canApplyVoice && (
                   <Button
                     size="sm"
                     disabled={busy === "audio_replace"}
@@ -2268,18 +2320,20 @@ function ProjectView({
                     ) : (
                       <Sparkles className="mr-1.5 h-3.5 w-3.5" />
                     )}
-                    {busy === "audio_replace" ? "Processando Whisper & FFmpeg..." : "Aplicar Nova Voz"}
+                    {busy === "audio_replace" ? "Processando..." : voiceMode === "native" ? "Manter voz e refazer legendas" : voiceMode === "changer" ? "Trocar timbre" : "Aplicar Nova Voz"}
                   </Button>
                 )}
 
-                <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={audioLipsync}
-                    onChange={(e) => setAudioLipsync(e.target.checked)}
-                  />
-                  Ativar Lip-Sync neural (LivePortrait)
-                </label>
+                {voiceMode === "external" && (
+                  <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={audioLipsync}
+                      onChange={(e) => setAudioLipsync(e.target.checked)}
+                    />
+                    Tentar lip-sync neural (só funciona se o servidor tiver o serviço)
+                  </label>
+                )}
               </div>
             </div>
           )}

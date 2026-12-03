@@ -187,18 +187,20 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'darktube_replace_audio',
-        description: 'Substitui a faixa de áudio de um criativo/vídeo do /flow por um áudio gravado externo (.webm, .mp3, .wav), sincroniza legendas dinâmicas via Whisper e opcionalmente dispara microserviço neural de Lip-Sync no rosto do personagem.',
+        description: 'Define a voz de um criativo do /flow e refaz as legendas. Origem da voz explícita via voiceMode: native (voz do próprio vídeo), changer (ElevenLabs Voice Changer por API, mantém a boca; exige voiceId) ou external (áudio enviado; a boca não acompanha).',
         inputSchema: {
           type: 'object',
           properties: {
             projectId: { type: 'string', description: 'ID do projeto no /flow para substituir o áudio e remontar com novas legendas' },
             videoPathOrUrl: { type: 'string', description: 'Ou caminho/URL do arquivo de vídeo MP4 avulso' },
-            audioPathOrUrl: { type: 'string', description: 'Caminho local ou URL do áudio gravado (.webm, .mp3, .wav)' },
+            audioPathOrUrl: { type: 'string', description: 'Caminho local ou URL do áudio gravado (.webm, .mp3, .wav). Obrigatório só em voiceMode "external"' },
+        voiceMode: { type: 'string', enum: ['native', 'changer', 'external'], description: 'native = voz do próprio vídeo; changer = ElevenLabs Voice Changer (exige voiceId); external = áudio enviado em audioPathOrUrl', default: 'external' },
+        voiceId: { type: 'string', description: 'Voz ElevenLabs de destino (obrigatório em voiceMode "changer")' },
             lipsync: { type: 'boolean', description: 'Se true, envia para microserviço de Lip-Sync para sincronizar os lábios com IA', default: false },
             outputDir: { type: 'string', description: 'Diretório de destino', default: './midia/criativos' },
             filename: { type: 'string', description: 'Nome preferido do arquivo final MP4' },
           },
-          required: ['audioPathOrUrl'],
+          required: [],
         },
       },
       {

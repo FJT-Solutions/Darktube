@@ -402,24 +402,30 @@ export async function assembleFlowProjectAction(id: string, options?: { wordsPer
 export async function replaceFlowAudioAction(projectId: string, formData: FormData) {
   try {
     const user = await requireUser()
+    const rawMode = String(formData.get("voiceMode") || "external")
+    const voiceMode = rawMode === "native" || rawMode === "changer" ? rawMode : "external"
+    const voiceId = String(formData.get("voiceId") || "")
     const file = formData.get("audio") as File | null
-    if (!file) throw new Error("Arquivo de áudio não enviado.")
+    if (!file && voiceMode === "external") throw new Error("Arquivo de áudio não enviado.")
 
     const lipsync = formData.get("lipsync") === "true"
 
-    const bytes = await file.arrayBuffer()
-    const buffer = Buffer.from(bytes)
-
-    const ext = path.extname(file.name) || ".webm"
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flow-user-audio-"))
-    const tmpAudioPath = path.join(tmpDir, `input_${Date.now()}${ext}`)
-    fs.writeFileSync(tmpAudioPath, buffer)
+    let tmpAudioPath: string | undefined
+    if (file) {
+      const buffer = Buffer.from(await file.arrayBuffer())
+      const ext = path.extname(file.name) || ".webm"
+      tmpAudioPath = path.join(tmpDir, `input_${Date.now()}${ext}`)
+      fs.writeFileSync(tmpAudioPath, buffer)
+    }
 
     try {
       const result = await replaceProjectAudio({
         userId: user.id,
         projectId,
         audioInput: tmpAudioPath,
+        voiceMode,
+        voiceId,
         lipsync,
         updateProject: true,
       })
@@ -430,6 +436,8 @@ export async function replaceFlowAudioAction(projectId: string, formData: FormDa
         srtUrl: result.srtUrl,
         burned: result.burned,
         lipsyncApplied: result.lipsyncApplied,
+        mouthSync: result.mouthSync,
+        notice: result.notice,
       }
     } finally {
       try {

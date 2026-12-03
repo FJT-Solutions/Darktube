@@ -42,9 +42,21 @@ const LIPSYNC_CANDIDATE_URLS = [
 export const HIGHLIGHT_KEYWORDS_RE =
   /^(RENDA|EXTRA|FOFOS|FELTRO|CHARME|CORAÇÕES|CORACOES|MOLDE|MOLDES|CONTORNO|ARGOLA|METAL|LILÁS|LILAS|FIBRA|TESOURA|CASEADO|SEGREDO|OURO|PRONTINHO|CINQUENTA|DEZ|REAIS|WHATSAPP|ATENÇÃO|ATENCAO|CUIDADO|PERIGO|DICA|PASSO|RECEITA|FÁCIL|FACIL|RÁPIDO|RAPIDO|DESCONTO|GRÁTIS|GRATIS|PROMOÇÃO|PROMOCAO)$/i;
 
+/**
+ * Origem da voz do criativo (sempre explícita):
+ *  - 'external': áudio enviado pelo usuário (arquivo/URL). A boca NÃO acompanha a nova voz.
+ *  - 'changer': ElevenLabs Voice Changer (speech-to-speech) por API sobre a fala do próprio vídeo.
+ *    Mantém ritmo e pausas, então a boca continua sincronizada. Usa a chave ElevenLabs do usuário.
+ *  - 'native': mantém a voz que o gerador de vídeo (Omni/Flow) já colocou no vídeo. Boca nativa.
+ */
+export type VoiceMode = 'external' | 'changer' | 'native';
+export type MouthSync = 'native' | 'voice_changer' | 'neural_model' | 'none';
+
 export interface ReplaceAudioOptions {
   videoInput: string; // Caminho local ou URL do MP4
-  audioInput: string; // Caminho local ou URL do áudio (.webm, .mp3, .wav, .m4a)
+  audioInput?: string; // Caminho local ou URL do áudio (.webm, .mp3, .wav, .m4a). Obrigatório só em voiceMode 'external'
+  voiceMode?: VoiceMode; // padrão: 'external'
+  voiceId?: string; // voz ElevenLabs de destino (obrigatório em voiceMode 'changer')
   outputPath: string; // Onde salvar o MP4 resultante
   lipsync?: boolean; // Se true, tenta rodar o modelo de lip-sync no rosto do vídeo
   syncWhisper?: boolean; // Se true, regera legendas com Whisper e queima no vídeo
@@ -67,9 +79,50 @@ export interface ReplaceAudioResult {
   assContent?: string;
   burned: boolean;
   lipsyncApplied: boolean;
-  method: 'lipsync_model' | 'ffmpeg_direct';
+  method: 'lipsync_model' | 'ffmpeg_direct' | 'voice_changer' | 'native_voice';
   layoutApplied: 'expert' | 'split';
+  voiceMode: VoiceMode;
+  /** Se a boca do vídeo acompanha a voz final, e por qual caminho. */
+  mouthSync: MouthSync;
+  /** Frase pronta (pt-BR) explicando o que foi feito, para mostrar ao usuário. */
+  notice: string;
   error?: string;
+}
+
+/**
+ * ElevenLabs Voice Changer (speech-to-speech): troca só o timbre e preserva o tempo da fala original.
+ * Extrai a fala do vídeo, converte pela API e devolve o caminho do WAV convertido.
+ */
+async function voiceChangerConvert(videoPath: string, voiceId: string, userId: string | undefined, tmpDir: string): Promise<string> {
+  const userKey = userId ? await getUserApiKey(userId, 'elevenlabs').catch(() => '') : '';
+  const key = (userKey || process.env.ELEVENLABS_API_KEY || process.env.XI_API_KEY || '').trim();
+  if (!key) {
+    throw new Error('Voice Changer exige a chave da ElevenLabs. Conecte-a em /credentials (card ElevenLabs).');
+  }
+  const inWav = path.join(tmpDir, 'vc_in.wav');
+  try {
+    await run(ffmpegBin(), ['-y', '-v', 'error', '-i', videoPath, '-vn', '-ac', '1', '-ar', '44100', inWav], { timeout: 60000 });
+  } catch {
+    throw new Error('O vídeo não tem faixa de áudio para o Voice Changer converter. Gere o take com fala (Omni) ou use um áudio externo.');
+  }
+  const fd = new FormData();
+  fd.append('model_id', 'eleven_multilingual_sts_v2');
+  fd.append('remove_background_noise', 'true');
+  fd.append('voice_settings', JSON.stringify({ stability: 0.5, similarity_boost: 0.85, style: 0.15 }));
+  fd.append('audio', new Blob([new Uint8Array(fs.readFileSync(inWav))]), 'vc_in.wav');
+  const res = await fetch(
+    `https://api.elevenlabs.io/v1/speech-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`,
+    { method: 'POST', headers: { 'xi-api-key': key }, body: fd, signal: AbortSignal.timeout(120_000) }
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`ElevenLabs Voice Changer falhou (${res.status}): ${errText.slice(0, 180)}`);
+  }
+  const mp3 = path.join(tmpDir, 'vc_out.mp3');
+  fs.writeFileSync(mp3, Buffer.from(await res.arrayBuffer()));
+  const outWav = path.join(tmpDir, 'vc_out.wav');
+  await run(ffmpegBin(), ['-y', '-v', 'error', '-i', mp3, '-ar', '44100', '-ac', '2', outWav], { timeout: 60000 });
+  return outWav;
 }
 
 /** Formata segundos no formato de tempo do SubStation Alpha (H:MM:SS.CC) */
@@ -254,8 +307,31 @@ export async function replaceVideoAudio(options: ReplaceAudioOptions): Promise<R
   const { syncWhisper = true, burnSubtitles = true } = options;
 
   try {
+    const voiceMode: VoiceMode = options.voiceMode || 'external';
+    if (voiceMode === 'external' && !options.audioInput) {
+      throw new Error('Modo de voz "external" exige um áudio (audioInput). Para manter a voz do vídeo use "native"; para trocar o timbre mantendo a boca use "changer".');
+    }
+    if (voiceMode === 'changer' && !String(options.voiceId || '').trim()) {
+      throw new Error('Modo de voz "changer" exige voiceId (voz ElevenLabs de destino).');
+    }
+    // Em 'changer' e 'native' o tempo da fala original é sagrado: sem silenceremove, atempo nem adelay.
+    const preserveTiming = voiceMode !== 'external';
+
     const resolvedVideo = await resolveLocalPath(options.videoInput, tmpDir, 'input_video.mp4');
-    const resolvedAudio = await resolveLocalPath(options.audioInput, tmpDir, 'input_audio.webm');
+    let resolvedAudio: string;
+    if (voiceMode === 'external') {
+      resolvedAudio = await resolveLocalPath(options.audioInput as string, tmpDir, 'input_audio.webm');
+    } else if (voiceMode === 'changer') {
+      resolvedAudio = await voiceChangerConvert(resolvedVideo, String(options.voiceId).trim(), options.userId, tmpDir);
+    } else {
+      // native: só extrai a fala do próprio vídeo para gerar as legendas
+      resolvedAudio = path.join(tmpDir, 'native_audio.wav');
+      try {
+        await run(ffmpegBin(), ['-y', '-v', 'error', '-i', resolvedVideo, '-vn', '-ac', '2', '-ar', '44100', resolvedAudio], { timeout: 60000 });
+      } catch {
+        throw new Error('Modo "native" pede a voz do próprio vídeo, mas o vídeo não tem faixa de áudio.');
+      }
+    }
 
     // 1. Dimensões do vídeo e layout adaptativo da Tríade
     const dims = await getVideoDimensions(resolvedVideo);
@@ -278,6 +354,7 @@ export async function replaceVideoAudio(options: ReplaceAudioOptions): Promise<R
     // Passo 2A: Remoção de silêncio inicial/final e compressão de pausas internas > 0.16s
     const compactWav = path.join(tmpDir, 'audio_compact.wav');
     try {
+      if (preserveTiming) throw new Error('timing preservado: sem silenceremove');
       await run(
         ffmpegBin(),
         [
@@ -291,7 +368,7 @@ export async function replaceVideoAudio(options: ReplaceAudioOptions): Promise<R
         { timeout: 45000 }
       );
     } catch (e: any) {
-      console.warn('[AudioReplace] silenceremove fallback:', e.message);
+      if (!preserveTiming) console.warn('[AudioReplace] silenceremove fallback:', e.message);
     }
 
     const inputForSlot = fs.existsSync(compactWav) && fs.statSync(compactWav).size > 1000 ? compactWav : resolvedAudio;
@@ -300,7 +377,9 @@ export async function replaceVideoAudio(options: ReplaceAudioOptions): Promise<R
 
     // Passo 2B: Calibração de atempo para caber no slot com margem confortável de corte (~0.60s)
     let ratio = 1.0;
-    if (speechDur > targetSlotDur - 0.70) {
+    if (preserveTiming) {
+      ratio = 1.0;
+    } else if (speechDur > targetSlotDur - 0.70) {
       ratio = Math.min(1.25, speechDur / (targetSlotDur - 0.85));
     } else if (speechDur < targetSlotDur - 1.90 && speechDur > 0.5) {
       ratio = Math.max(0.90, speechDur / (targetSlotDur - 1.45));
@@ -308,7 +387,9 @@ export async function replaceVideoAudio(options: ReplaceAudioOptions): Promise<R
 
     // Passo 2C: adelay=140|140 para início cirúrgico da voz aos 0.14s (respiro/piscada natural)
     const slotWav = path.join(tmpDir, 'audio_slot_calibrated.wav');
-    const afSlot = `adelay=140|140,atempo=${ratio.toFixed(4)},apad=whole_dur=${targetSlotDur.toFixed(2)}`;
+    const afSlot = preserveTiming
+      ? `apad=whole_dur=${targetSlotDur.toFixed(2)}`
+      : `adelay=140|140,atempo=${ratio.toFixed(4)},apad=whole_dur=${targetSlotDur.toFixed(2)}`;
     await run(
       ffmpegBin(),
       [
@@ -325,17 +406,23 @@ export async function replaceVideoAudio(options: ReplaceAudioOptions): Promise<R
     );
 
     const alignedAudio = fs.existsSync(slotWav) && fs.statSync(slotWav).size > 1000 ? slotWav : inputForSlot;
-    const finalSpeechEnd = Math.min(targetSlotDur - 0.10, 0.14 + speechDur / ratio);
+    const finalSpeechEnd = preserveTiming
+      ? Math.min(targetSlotDur - 0.05, speechDur)
+      : Math.min(targetSlotDur - 0.10, 0.14 + speechDur / ratio);
     console.log(
       `[AudioReplace][Tríade] SpeechDur=${speechDur.toFixed(2)}s | ratio=${ratio.toFixed(2)} | Janela=[0.14s .. ${finalSpeechEnd.toFixed(2)}s] | Slot=${targetSlotDur}s | Layout=${layoutApplied}`
     );
 
     // 3. Lip-Sync Neural (se solicitado)
     let lipsyncApplied = false;
-    let method: 'lipsync_model' | 'ffmpeg_direct' = 'ffmpeg_direct';
+    let method: ReplaceAudioResult['method'] = 'ffmpeg_direct';
     const mergedAudioVideo = path.join(tmpDir, 'merged_audio_video.mp4');
 
-    if (options.lipsync) {
+    if (voiceMode === 'native') {
+      // Mantém a voz que o gerador de vídeo já colocou: o vídeo segue intacto, só ganha legenda depois.
+      fs.copyFileSync(resolvedVideo, mergedAudioVideo);
+      method = 'native_voice';
+    } else if (options.lipsync && voiceMode === 'external') {
       const lipsyncTmp = path.join(tmpDir, 'lipsync_out.mp4');
       const ok = await tryNeuralLipSync(resolvedVideo, alignedAudio, lipsyncTmp);
       if (ok && fs.existsSync(lipsyncTmp)) {
@@ -346,7 +433,8 @@ export async function replaceVideoAudio(options: ReplaceAudioOptions): Promise<R
     }
 
     // Se não usou lipsync neural (ou se falhou/desativado), faz a substituição limpa com FFmpeg
-    if (!lipsyncApplied) {
+    if (voiceMode === 'changer') method = 'voice_changer';
+    if (!lipsyncApplied && voiceMode !== 'native') {
       const args = [
         '-y',
         '-i', resolvedVideo,
@@ -373,7 +461,7 @@ export async function replaceVideoAudio(options: ReplaceAudioOptions): Promise<R
       const apiKey = options.userId ? await getUserApiKey(options.userId, 'openai').catch(() => '') : process.env.OPENAI_API_KEY || '';
       const lang = options.language || 'pt';
 
-      const words = await transcribeWhisper(alignedAudio, lang, apiKey).catch((e) => {
+      const words = await transcribeWhisper(alignedAudio, lang, apiKey, preserveTiming ? options.scriptText : undefined).catch((e) => {
         console.warn('[AudioReplace] Whisper falhou:', e.message);
         return null;
       });
@@ -381,8 +469,10 @@ export async function replaceVideoAudio(options: ReplaceAudioOptions): Promise<R
       let timedDialogue: { start: number; end: number; text: string; words?: string[] }[] = [];
 
       // Prioridade 1: Roteiro oficial com Forced Token Alignment (100% livre de erros ortográficos)
-      if (options.scriptText && options.scriptText.trim().length > 0) {
-        timedDialogue = forcedAlignTokens(options.scriptText, 0.14, finalSpeechEnd);
+      // Com tempo preservado (changer/native) a fala real manda: usa as palavras do Whisper e deixa o roteiro só como reserva.
+      const useScriptFirst = !preserveTiming && Boolean(options.scriptText && options.scriptText.trim().length > 0);
+      if (useScriptFirst) {
+        timedDialogue = forcedAlignTokens(options.scriptText as string, 0.14, finalSpeechEnd);
       } else if (words && words.length > 0) {
         // Prioridade 2: Transcrição Whisper com Word Tightening e Anti-Flicker
         const tightened = tightenWords(words).map((w) => ({
@@ -404,6 +494,8 @@ export async function replaceVideoAudio(options: ReplaceAudioOptions): Promise<R
           text: c.text,
           words: c.text.split(/\s+/).filter(Boolean),
         }));
+      } else if (options.scriptText && options.scriptText.trim().length > 0) {
+        timedDialogue = forcedAlignTokens(options.scriptText, preserveTiming ? 0.1 : 0.14, finalSpeechEnd);
       }
 
       if (timedDialogue.length > 0) {
@@ -508,6 +600,24 @@ export async function replaceVideoAudio(options: ReplaceAudioOptions): Promise<R
 
     const finalProbe = await probe(options.outputPath);
 
+    let mouthSync: MouthSync;
+    let notice: string;
+    if (voiceMode === 'native') {
+      mouthSync = 'native';
+      notice = 'Voz original do vídeo mantida (a do gerador, como o Omni). A boca já vem sincronizada com ela.';
+    } else if (voiceMode === 'changer') {
+      mouthSync = 'voice_changer';
+      notice = 'Voz trocada pelo ElevenLabs Voice Changer, que mantém o ritmo da fala original. A boca continua acompanhando a nova voz.';
+    } else if (lipsyncApplied) {
+      mouthSync = 'neural_model';
+      notice = 'Voz externa aplicada e boca ajustada pelo serviço neural de lip-sync.';
+    } else {
+      mouthSync = 'none';
+      notice = options.lipsync
+        ? 'Voz externa aplicada, mas a boca NÃO acompanha: o serviço neural de lip-sync não respondeu. Para manter a boca sincronizada use o modo "changer" (troca o timbre mantendo o ritmo) ou "native" (voz do próprio vídeo).'
+        : 'Voz externa aplicada sem ajuste de boca. Para manter a boca sincronizada use o modo "changer" (troca o timbre mantendo o ritmo) ou "native" (voz do próprio vídeo).';
+    }
+
     return {
       success: true,
       outputPath: options.outputPath,
@@ -520,6 +630,9 @@ export async function replaceVideoAudio(options: ReplaceAudioOptions): Promise<R
       lipsyncApplied,
       method,
       layoutApplied,
+      voiceMode,
+      mouthSync,
+      notice,
     };
   } finally {
     try {
@@ -535,7 +648,9 @@ export async function replaceVideoAudio(options: ReplaceAudioOptions): Promise<R
 export async function replaceProjectAudio(options: {
   userId?: string;
   projectId: string;
-  audioInput: string;
+  audioInput?: string;
+  voiceMode?: VoiceMode;
+  voiceId?: string;
   takeIndex?: number;
   lipsync?: boolean;
   layout?: 'expert' | 'split' | 'auto';
@@ -546,6 +661,9 @@ export async function replaceProjectAudio(options: {
   updateProject?: boolean;
 }) {
   const { userId, projectId, audioInput, lipsync = false, outputDir = './midia/criativos', updateProject = true } = options;
+  const voiceMode: VoiceMode = options.voiceMode || 'external';
+  // changer/native precisam da fala original dos takes: não podemos descartar o áudio na remontagem.
+  const keepOriginalAudio = voiceMode !== 'external';
 
   // Busca projeto no banco (aceita ID completo ou prefixo de ID)
   const querySql = userId
@@ -614,7 +732,17 @@ export async function replaceProjectAudio(options: {
         const raw = path.join(tmpDir, `raw_${clip.n}.mp4`);
         const norm = path.join(tmpDir, `norm_${clip.n}.mp4`);
         fs.writeFileSync(raw, await readStored(clip.url));
-        await run(ffmpegBin(), ['-y', '-i', raw, '-vf', vf, '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-an', norm], { timeout: 120000 });
+        let args: string[];
+        if (!keepOriginalAudio) {
+          args = ['-y', '-i', raw, '-vf', vf, '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-an', norm];
+        } else {
+          const rawProbe = await run(ffmpegBin(), ['-hide_banner', '-i', raw]).catch((e: any) => e);
+          const rawHasAudio = /Audio:/.test(String(rawProbe?.stderr || ''));
+          args = rawHasAudio
+            ? ['-y', '-i', raw, '-vf', vf, '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-c:a', 'aac', '-ar', '44100', '-ac', '2', norm]
+            : ['-y', '-i', raw, '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-vf', vf, '-map', '0:v:0', '-map', '1:a:0', '-shortest', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-c:a', 'aac', norm];
+        }
+        await run(ffmpegBin(), args, { timeout: 120000 });
         normalizedClips.push(norm);
       }
 
@@ -632,6 +760,8 @@ export async function replaceProjectAudio(options: {
     const result = await replaceVideoAudio({
       videoInput: cleanVideoPath,
       audioInput,
+      voiceMode,
+      voiceId: options.voiceId,
       outputPath: outPath,
       lipsync,
       syncWhisper: true,

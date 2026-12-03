@@ -1221,7 +1221,9 @@ export async function assembleFlowCreative(input: AssembleCreativeInput) {
 export interface ReplaceCreativeAudioInput {
   projectId?: string;
   videoPathOrUrl?: string;
-  audioPathOrUrl: string;
+  audioPathOrUrl?: string;
+  voiceMode?: 'external' | 'changer' | 'native';
+  voiceId?: string;
   lipsync?: boolean;
   layout?: 'expert' | 'split' | 'auto';
   scriptText?: string;
@@ -1234,7 +1236,8 @@ export interface ReplaceCreativeAudioInput {
  * aplicando a Tríade do Slot Atômico (início aos 0.14s, anti-buraco, forced alignment e Y adaptativo).
  */
 export async function replaceCreativeAudio(input: ReplaceCreativeAudioInput) {
-  const { projectId, videoPathOrUrl, audioPathOrUrl, lipsync = false, layout, scriptText, outputDir = './midia/criativos', filename } = input;
+  const { projectId, videoPathOrUrl, audioPathOrUrl, voiceId, lipsync = false, layout, scriptText, outputDir = './midia/criativos', filename } = input;
+  const voiceMode = input.voiceMode === 'native' || input.voiceMode === 'changer' ? input.voiceMode : 'external';
 
   if (projectId) {
     const { rows } = await pool.query(
@@ -1249,6 +1252,8 @@ export async function replaceCreativeAudio(input: ReplaceCreativeAudioInput) {
       userId,
       projectId: realId,
       audioInput: audioPathOrUrl,
+      voiceMode,
+      voiceId,
       lipsync,
       layout,
       scriptText,
@@ -1269,6 +1274,8 @@ export async function replaceCreativeAudio(input: ReplaceCreativeAudioInput) {
   return await replaceVideoAudio({
     videoInput: videoPathOrUrl,
     audioInput: audioPathOrUrl,
+    voiceMode,
+    voiceId,
     outputPath: outPath,
     lipsync,
     layout,
