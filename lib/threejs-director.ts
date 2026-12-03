@@ -59,7 +59,7 @@ function extractJsonBlock(raw: string): any {
   return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
 }
 
-async function resolveDirectorCandidates(userId: string, preferred?: FlowProvider): Promise<Array<{ provider: FlowProvider; apiKey: string }>> {
+export async function resolveDirectorCandidates(userId: string, preferred?: FlowProvider): Promise<Array<{ provider: FlowProvider; apiKey: string }>> {
   const order: FlowProvider[] = [];
   if (preferred && FLOW_PROVIDERS.includes(preferred)) order.push(preferred);
   for (const p of FLOW_PROVIDERS) if (!order.includes(p)) order.push(p);
