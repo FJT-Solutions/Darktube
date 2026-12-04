@@ -2441,6 +2441,7 @@ def _interact_browser_flow(
     title = str(payload.get("title") or caption[:90] or "Dark Clip").strip()
 
     if platform == "tiktok" and action == "publish":
+        dismiss_platform_overlays(page, "tiktok", steps)
         file_input = page.locator('input[type="file"][accept*="video"], input[type="file"]').first
         if file_input.count() == 0:
             for frame in page.frames:
@@ -2458,6 +2459,7 @@ def _interact_browser_flow(
             file_input.set_input_files(str(video_file))
             steps.append(f"video injetado no TikTok Studio ({video_file.name})")
             page.wait_for_timeout(4000)
+            dismiss_platform_overlays(page, "tiktok", steps)
 
         if caption:
             cap_box = page.locator('div[contenteditable="true"]').first
@@ -2470,6 +2472,7 @@ def _interact_browser_flow(
                         focused = True
                         break
                     except Exception:
+                        dismiss_platform_overlays(page, "tiktok", steps)
                         page.keyboard.press("Escape")
                         page.wait_for_timeout(2500)
                 if not focused:
@@ -2481,6 +2484,7 @@ def _interact_browser_flow(
                 page.keyboard.type(caption, delay=20)
                 steps.append("legenda preenchida no TikTok Studio")
 
+        dismiss_platform_overlays(page, "tiktok", steps)
         pub_btn = page.locator('button:has-text("Publicar"), button:has-text("Post")').first
         if dry_run:
             steps.append("TRAVA DE ENSAIO ATIVA: botao final 'Publicar' nao foi clicado")
@@ -2489,11 +2493,25 @@ def _interact_browser_flow(
         if pub_btn.count() == 0:
             return {"ok": False, "dryRun": False, "error": "Botao 'Publicar' nao encontrado no TikTok Studio."}
         pub_btn.click()
-        page.wait_for_timeout(5000)
+        page.wait_for_timeout(2500)
+        confirm_pub = page.locator(
+            '[role="dialog"]:has-text("Publicar") button:has-text("Publicar"), '
+            '[role="dialog"]:has-text("Continue") button:has-text("Post"), '
+            '[role="dialog"]:has-text("Continuar") button:has-text("Publicar agora"), '
+            '[role="dialog"]:has-text("Post now") button:has-text("Post now")'
+        ).first
+        if confirm_pub.count() > 0 and confirm_pub.is_visible():
+            try:
+                confirm_pub.click(timeout=5000)
+                steps.append("confirmou aviso secundario de publicacao no TikTok Studio")
+            except Exception:
+                pass
+        page.wait_for_timeout(3500)
         steps.append("clicou em Publicar no TikTok (LIVE)")
         return {"ok": True, "dryRun": False, "publishedUrl": page.url}
 
     if platform == "instagram" and action == "publish":
+        dismiss_platform_overlays(page, "instagram", steps)
         create_btn = page.locator('a[href*="/create"], svg[aria-label="Nova publicação"], svg[aria-label="New post"], text="Criar", text="Create"').first
         if create_btn.count() == 0:
             if dry_run:
@@ -2538,6 +2556,7 @@ def _interact_browser_flow(
         return {"ok": True, "dryRun": False, "publishedUrl": page.url}
 
     if platform == "facebook" and action == "publish":
+        dismiss_facebook_overlays(page, steps)
         wanted_page = str(payload.get("facebookPageId") or "").strip()
         wanted_name = str(payload.get("facebookPageName") or "").strip()
         if wanted_page:
@@ -2633,6 +2652,7 @@ def _interact_browser_flow(
         return {"ok": True, "dryRun": False, "publishedUrl": page.url}
 
     if platform == "youtube" and action == "publish":
+        dismiss_platform_overlays(page, "youtube", steps)
         create_btn = page.locator('#create-icon, ytcp-button#create-icon, button[aria-label*="Criar" i], button[aria-label*="Create" i]').first
         if create_btn.count() > 0:
             create_btn.click()
@@ -2678,6 +2698,81 @@ def _interact_browser_flow(
     return {"ok": False, "dryRun": dry_run, "error": f"Combinacao nao suportada: {platform}/{action}"}
 
 
+_PLATFORM_OVERLAY_SELECTORS: Dict[str, Tuple[str, ...]] = {
+    "facebook": (
+        '[role="dialog"] [aria-label="Fechar"]',
+        '[role="dialog"] [aria-label="Close"]',
+        'div[aria-label="Fechar"][role="button"]',
+        'div[aria-label="Close"][role="button"]',
+    ),
+    "tiktok": (
+        '[data-e2e="modal-close-inner-button"]',
+        '[role="dialog"] button[aria-label="Fechar"]',
+        '[role="dialog"] button[aria-label="Close"]',
+        '[role="dialog"] button:has-text("Entendi")',
+        '[role="dialog"] button:has-text("Got it")',
+        '[role="dialog"] button:has-text("Agora não")',
+        '[role="dialog"] button:has-text("Not now")',
+        '[role="dialog"] button:has-text("Pular")',
+        '[role="dialog"] button:has-text("Skip")',
+        '[role="dialog"] button:has-text("Fechar")',
+        'button:has-text("Aceitar todos os cookies")',
+    ),
+    "instagram": (
+        'button:has-text("Agora não")',
+        'button:has-text("Not Now")',
+        '[role="dialog"]:has-text("Reels") button:has-text("OK")',
+        'button:has-text("Recusar cookies opcionais")',
+    ),
+    "youtube": (
+        'ytcp-feature-discovery-dialog #close-button',
+        'ytcp-warm-welcome-dialog #dismiss-button',
+        'tp-yt-paper-dialog:has-text("Entendi") button:has-text("Entendi")',
+        'tp-yt-paper-dialog:has-text("Got it") button:has-text("Got it")',
+    ),
+}
+
+
+def dismiss_platform_overlays(page: Any, platform: str, steps: Optional[List[str]] = None) -> bool:
+    """Closes dismissible onboarding, cookie, or security warning modals for the target platform."""
+    plat = (platform or "").strip().lower()
+    selectors = _PLATFORM_OVERLAY_SELECTORS.get(plat, ())
+    if not selectors:
+        return False
+    dismissed = False
+    for _ in range(3):
+        closed_this_pass = False
+        for sel in selectors:
+            loc = page.locator(sel)
+            if loc.count() == 0:
+                continue
+            try:
+                btn = loc.first
+                if not btn.is_visible(timeout=900):
+                    continue
+                if plat == "tiktok":
+                    dlg_txt = (btn.locator("xpath=ancestor::*[@role='dialog'][1]").inner_text() or "").lower() if btn.locator("xpath=ancestor::*[@role='dialog'][1]").count() > 0 else ""
+                    if any(w in dlg_txt for w in ("descartar", "discard", "sair desta pagina", "sair da página", "leave page")):
+                        continue
+                btn.click(timeout=3000)
+                page.wait_for_timeout(1000)
+                dismissed = True
+                closed_this_pass = True
+                break
+            except Exception:
+                pass
+        if not closed_this_pass:
+            break
+    if dismissed and steps is not None:
+        steps.append(f"modal/aviso do {plat.upper()} fechado automaticamente")
+    return dismissed
+
+
+def dismiss_facebook_overlays(page: Any, steps: Optional[List[str]] = None) -> bool:
+    """Backward-compatible wrapper for Facebook overlay dismissal."""
+    return dismiss_platform_overlays(page, "facebook", steps)
+
+
 def resolve_facebook_numeric_page_id(page: Any, wanted: str) -> Optional[str]:
     """Opens the Page (slug or URL) with the logged-in profile and reads its numeric id from the page source."""
     wanted = (wanted or "").strip()
@@ -2687,6 +2782,12 @@ def resolve_facebook_numeric_page_id(page: Any, wanted: str) -> Optional[str]:
     page.goto(url, timeout=45000)
     page.wait_for_load_state("domcontentloaded")
     page.wait_for_timeout(2500)
+    dismiss_facebook_overlays(page)
+    if "hacked-protection" in (page.url or ""):
+        page.goto(url, timeout=45000)
+        page.wait_for_load_state("domcontentloaded")
+        page.wait_for_timeout(2500)
+        dismiss_facebook_overlays(page)
     html = page.content()
     for pattern in (
         r'"pageID":"(\d{5,})"',
@@ -2917,6 +3018,7 @@ def execute_browser_job(
             steps.append(f"navegador real aberto em {current_url} | logged_in={logged_in}")
 
             if logged_in and platform == "facebook" and action == "publish":
+                dismiss_facebook_overlays(page, steps)
                 wanted_page = str(payload.get("facebookPageId") or "").strip()
                 if wanted_page and not wanted_page.isdigit():
                     try:
@@ -2931,8 +3033,17 @@ def execute_browser_job(
                             page.goto(f"{PLATFORM_URLS['facebook']['publish']}?asset_id={numeric_id}", timeout=45000)
                             page.wait_for_load_state("domcontentloaded")
                             page.wait_for_timeout(2500)
+                            dismiss_facebook_overlays(page, steps)
                         except Exception as nav_err2:
                             steps.append(f"aviso ao abrir a pagina alvo: {type(nav_err2).__name__}")
+                    elif "business.facebook.com" not in (page.url or ""):
+                        try:
+                            page.goto(PLATFORM_URLS["facebook"]["publish"], timeout=45000)
+                            page.wait_for_load_state("domcontentloaded")
+                            page.wait_for_timeout(2500)
+                            dismiss_facebook_overlays(page, steps)
+                        except Exception as nav_err3:
+                            steps.append(f"aviso ao retornar ao Reels Composer: {type(nav_err3).__name__}")
 
             if not logged_in:
                 context.close()
