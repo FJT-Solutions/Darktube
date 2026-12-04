@@ -218,7 +218,7 @@ async function build(live, profile, state) {
   log(`  momento: ${start}-${end}s "${choice.title}" (${choice.why})`)
   log('@@progress 2/5\n[3/5] construcao: corte 9:16 + narracao comentada')
   const credit = '@' + String(cj.channel || 'streamer').replace(/\s+/g, '').toLowerCase()
-  const mk = await sh('node', [join(here, 'live-cuts.mjs'), 'make', url, String(start), String(end), '--title', choice.title, '--credit', credit, '--name', name])
+  const mk = await sh('node', [join(here, 'live-cuts.mjs'), 'make', url, String(start), String(end), '--title', choice.title, '--name', name])
   const cam = (() => { try { return JSON.parse(mk.out.match(/rosto: (.*)/)[1]).cam || null } catch { return null } })()
   const w = join(DIR, 'live', live.id, name)
   const words = assWords(join(w, 'c.ass'))
@@ -257,8 +257,8 @@ async function audit(b, profile) {
   if (/silence_start/.test(det)) fails.push('silencio >2,5 s')
   const sheet = b.out.replace(/\.mp4$/, '_quadros.png')
   const img = existsSync(sheet) ? readFileSync(sheet).toString('base64') : null
-  const verdict = await llm(`Voce e o auditor final do canal "${profile.name}". Seja rigoroso: na duvida, reprove. Responda JSON.`,
-    `Live original: "${b.cj.title}" (${b.cj.channel}). Titulo do corte: "${b.choice.title}". Narracao: ${JSON.stringify({ intro: b.script.intro, pause: b.script.pause, outro: b.script.outro })}. Legenda do post: ${JSON.stringify(b.script.caption)}. Fala do streamer: ${JSON.stringify(b.words.map((x) => x[1]).join(' ').slice(0, 1500))}.\nA imagem e uma prancha de quadros do video final (9:16: camera do streamer em cima, conteudo embaixo, legenda amarela/branca).\nCheque: (1) e conteudo real de ${profile.topic} (nao trailer/noticia); (2) a narracao comenta de verdade e nao inventa fatos; (3) sem spoiler de final/cinematica de historia; (4) titulo honesto; (5) credito ao streamer presente; (6) sem conteudo sexual, odio ou ofensa grave na fala/legenda; (7) layout ok (camera em cima, conteudo embaixo, legenda legivel, nada cortado de forma estranha); (8) idioma ${profile.language}; (9) o MOMENTO e de fato engracado, surpreendente ou impressionante e se entende sozinho (conversa banal, streamer falando da hora, lendo chat ou esperando = reprovar); (10) a narracao e especifica sobre o que acontece na tela (frases genericas tipo "imperdivel", "vibe", "momento perfeito" sem fato concreto = reprovar). Os itens 9 e 10 pesam tanto quanto os outros.\nJSON: {"approved":bool,"score":0-100,"issues":["..."]}`, img ? [img] : [])
+  const verdict = await llm(`Voce e o auditor final do canal "${profile.name}". Seja rigoroso: na duvida, reprove. Contexto temporal: estamos em dezembro de 2026 e GTA 6 ja foi lancado oficialmente, portanto NAO reprove alegando que o jogo ainda nao lancou. Responda JSON.`,
+    `Live original: "${b.cj.title}" (${b.cj.channel}). Titulo do corte: "${b.choice.title}". Narracao: ${JSON.stringify({ intro: b.script.intro, pause: b.script.pause, outro: b.script.outro })}. Legenda do post: ${JSON.stringify(b.script.caption)}. Fala do streamer: ${JSON.stringify(b.words.map((x) => x[1]).join(' ').slice(0, 1500))}.\nA imagem e uma prancha de quadros do video final (9:16: camera do streamer em cima, conteudo embaixo, legenda amarela/branca).\nCheque: (1) e conteudo real de ${profile.topic} (nao trailer/noticia); (2) a narracao comenta de verdade e nao inventa fatos; (3) sem spoiler de final/cinematica de historia; (4) titulo honesto; (5) credito ao streamer presente na legenda do post (nao exige credito dentro do video); (6) sem conteudo sexual, odio ou ofensa grave na fala/legenda; (7) layout ok (camera em cima, conteudo embaixo, legenda legivel, nada cortado de forma estranha); (8) idioma ${profile.language}; (9) o MOMENTO e de fato engracado, surpreendente ou impressionante e se entende sozinho (conversa banal, streamer falando da hora, lendo chat ou esperando = reprovar); (10) a narracao e especifica sobre o que acontece na tela (frases genericas tipo "imperdivel", "vibe", "momento perfeito" sem fato concreto = reprovar). Os itens 9 e 10 pesam tanto quanto os outros.\nJSON: {"approved":bool,"score":0-100,"issues":["..."]}`, img ? [img] : [])
   if (!verdict.approved || verdict.score < profile.minScore) fails.push(...(verdict.issues?.length ? verdict.issues : [`auditoria IA reprovou (nota ${verdict.score})`]))
   const report = { ok: !fails.length, score: verdict.score, fails, issues: verdict.issues || [] }
   writeFileSync(b.out.replace(/\.mp4$/, '_auditoria.json'), JSON.stringify(report, null, 1))
@@ -267,8 +267,33 @@ async function audit(b, profile) {
 }
 
 // ---------- 4. post ----------
+function resolveNextPublishAt(timesVal) {
+  const arr = Array.isArray(timesVal) ? timesVal : String(timesVal || '').split(/[\r\n,]+/)
+  const list = arr.map((s) => s.trim().match(/^(\d{1,2}):(\d{2})$/)).filter(Boolean).map((m) => ({ h: Math.min(23, +m[1]), m: Math.min(59, +m[2]) }))
+  if (!list.length) return ''
+  const now = new Date(), minTarget = new Date(now.getTime() + 15 * 60000), cands = []
+  for (let day = 0; day <= 1; day++) for (const { h, m } of list) {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + day, h, m, 0, 0)
+    if (d >= minTarget) cands.push(d)
+  }
+  cands.sort((a, b) => a - b)
+  return cands[0] ? cands[0].toISOString() : ''
+}
+
+function saveScheduleHint(postId, publishAt) {
+  if (!postId || !publishAt) return
+  const fp = join(DIR, 'schedule_queue.json')
+  let list = []
+  try { if (existsSync(fp)) list = JSON.parse(readFileSync(fp, 'utf8')) } catch {}
+  const cutoff = Date.now() - 48 * 3600000
+  list = (Array.isArray(list) ? list : []).filter((x) => x && x.postId !== postId && new Date(x.at || 0).getTime() > cutoff)
+  list.push({ postId, publishAt, at: new Date().toISOString() })
+  writeFileSync(fp, JSON.stringify(list, null, 1))
+}
+
 async function post(b, profile, accountsPayload) {
   log('@@progress 4/5\n[5/5] postagem pelo DarkTube')
+  const publishAt = opt('--publish-at') || (profile.scheduleEnabled ? resolveNextPublishAt(profile.publishTimes) : '')
   const fd = new FormData(); const name = basename(b.out)
   fd.append('file', new Blob([readFileSync(b.out)], { type: 'video/mp4' }), name); fd.append('filename', name)
   const up = await (await fetch(`${BASE}/api/storage/upload`, { method: 'POST', body: fd })).json()
@@ -276,10 +301,14 @@ async function post(b, profile, accountsPayload) {
   const title = `${b.choice.title} #shorts`.slice(0, 100)
   const r = await fetch(`${BASE}/api/dark-clips/post-ready`, {
     method: 'POST', headers: { Authorization: `Bearer ${authToken()}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ videoUrl: `/api/storage/${up.filename}`, title, caption: b.script.caption, hashtags: b.script.hashtags || profile.hashtags, ...accountsPayload, dispatchNow: true }),
+    body: JSON.stringify({ videoUrl: `/api/storage/${up.filename}`, title, caption: b.script.caption, hashtags: b.script.hashtags || profile.hashtags, ...accountsPayload, ...(publishAt ? { publishAt } : {}), dispatchNow: true }),
   })
   const j = await r.json()
   if (!j.success) throw new Error('post-ready falhou: ' + JSON.stringify(j).slice(0, 200))
+  if (publishAt) {
+    saveScheduleHint(j.postId, publishAt)
+    log(`  agendamento YouTube definido para: ${new Date(publishAt).toLocaleString('pt-BR')}`)
+  }
   return j.postId
 }
 

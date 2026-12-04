@@ -264,6 +264,7 @@ export async function triggerSocialDispatcher(options: DispatchOptions): Promise
           extra: {
             ...(fbPage ? { facebookPageId: fbPage.id, facebookPageName: fbPage.name, facebookPageResolved: fbPage.resolved } : {}),
             ...(accLabel ? { accountLabel: accLabel } : {}),
+            ...(remodelData?.publish_at ? { publishAt: String(remodelData.publish_at) } : {}),
           },
         });
         enqueuedResidentialTargets.push(`${plat}@${accId}${accLabel ? ` (${accLabel})` : ''}`);

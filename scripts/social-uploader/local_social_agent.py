@@ -44,7 +44,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -2022,11 +2022,44 @@ def _sanitize_youtube_text(raw: str, max_len: int) -> str:
     return cleaned
 
 
+def _resolve_youtube_schedule_dt(payload: Dict[str, Any], job: Optional[Dict[str, Any]] = None) -> Optional[datetime]:
+    """Resolve horario futuro de agendamento no YouTube Studio (payload/extra ou schedule_queue.json local)."""
+    extra = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
+    raw_at = str(payload.get("publishAt") or extra.get("publishAt") or "").strip()
+    if not raw_at and job:
+        q_path = Path(os.environ.get("CUTS_DIR") or (Path.home() / "darktube-cuts")) / "schedule_queue.json"
+        if q_path.exists():
+            try:
+                items = json.loads(q_path.read_text(encoding="utf-8"))
+                job_post = str(job.get("post_id") or "")
+                job_title = str(payload.get("title") or "").strip()
+                for item in (items if isinstance(items, list) else []):
+                    if (job_post and str(item.get("postId") or "") == job_post) or (
+                        job_title and str(item.get("title") or "").strip() == job_title
+                    ):
+                        raw_at = str(item.get("publishAt") or "").strip()
+                        break
+            except Exception:
+                pass
+    if not raw_at:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw_at.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+        if dt <= datetime.now() + timedelta(minutes=2):
+            return None
+        return dt
+    except Exception:
+        return None
+
+
 def _complete_youtube_studio_wizard(
     page: Any,
     payload: Dict[str, Any],
     dry_run: bool,
     steps: List[str],
+    job: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Preenche Titulo, Descricao, 'Nao e conteudo para criancas', avanca ate Visibilidade,
@@ -2129,8 +2162,9 @@ def _complete_youtube_studio_wizard(
         return {"ok": True, "dryRun": True, "ready": True, "publishedUrl": short_url or None}
 
     # 4. Avanca pelas etapas (Elementos / Monetizacao / Verificacoes) ate chegar em Visibilidade
+    sched_dt = _resolve_youtube_schedule_dt(payload, job=job)
     privacy_raw = str(payload.get("privacy") or "public").strip().lower()
-    vis_name = {
+    vis_name = "SCHEDULE" if sched_dt else {
         "private": "PRIVATE",
         "privado": "PRIVATE",
         "unlisted": "UNLISTED",
@@ -2140,6 +2174,10 @@ def _complete_youtube_studio_wizard(
     vis_radio = scope.locator(
         f'tp-yt-paper-radio-button[name="{vis_name}"], tp-yt-paper-radio-button#{vis_name.lower()}-radio-button'
     ).first
+    if vis_name == "SCHEDULE":
+        vis_radio = scope.locator(
+            'tp-yt-paper-radio-button#schedule-radio-button, tp-yt-paper-radio-button[name="SCHEDULE"], #schedule-radio-button'
+        ).first
 
     for step_idx in range(6):
         if vis_radio.count() > 0 and vis_radio.is_visible():
@@ -2156,7 +2194,7 @@ def _complete_youtube_studio_wizard(
         steps.append(f"clicou em Avancar no YouTube Studio ({step_idx + 1})")
         page.wait_for_timeout(1500)
 
-    # 5. Seleciona obrigatoriamente a visibilidade (PUBLIC por padrao) para nao salvar como Rascunho
+    # 5. Seleciona obrigatoriamente a visibilidade (PUBLIC por padrao, ou SCHEDULE quando agendado)
     if vis_radio.count() == 0 or not vis_radio.is_visible():
         shot = SESSIONS_DIR / "yt_debug_visibility.png"
         page.screenshot(path=str(shot), full_page=True)
@@ -2168,10 +2206,13 @@ def _complete_youtube_studio_wizard(
 
     vis_radio.scroll_into_view_if_needed()
     if vis_radio.get_attribute("aria-checked") != "true":
-        vis_radio.click(timeout=10000)
+        try:
+            vis_radio.click(timeout=6000, force=True)
+        except Exception:
+            pass
         page.wait_for_timeout(600)
     if vis_radio.get_attribute("aria-checked") != "true":
-        vis_radio.evaluate("el => el.click()")
+        vis_radio.evaluate("el => { const t = el.querySelector('#radioContainer') || el; t.click(); }")
         page.wait_for_timeout(600)
     if vis_radio.get_attribute("aria-checked") != "true":
         shot = SESSIONS_DIR / "yt_debug_visibility_check.png"
@@ -2182,6 +2223,50 @@ def _complete_youtube_studio_wizard(
             "error": f"Nao consegui selecionar a visibilidade '{vis_name}' no YouTube Studio; print em {shot}",
         }
     steps.append(f"visibilidade selecionada no YouTube Studio: {vis_name}")
+
+    if sched_dt is not None:
+        page.wait_for_timeout(700)
+        date_input = scope.locator(
+            'ytcp-date-picker input, #datepicker-trigger input, input[aria-label*="data" i], input[aria-label*="date" i]'
+        ).first
+        time_input = scope.locator(
+            '#time-of-day-container input, ytcp-time-of-day-picker input, input[aria-label*="hora" i], input[aria-label*="time" i]'
+        ).first
+        if date_input.count() == 0 or time_input.count() == 0:
+            shot = SESSIONS_DIR / "yt_debug_schedule.png"
+            page.screenshot(path=str(shot), full_page=True)
+            return {
+                "ok": False,
+                "dryRun": False,
+                "error": f"Campos de data/hora do agendamento nao encontrados no YouTube Studio; print em {shot}",
+            }
+        cur_date_txt = (date_input.input_value() or "").strip()
+        if re.match(r"^\d{2}/\d{2}/\d{4}$", cur_date_txt):
+            date_str = sched_dt.strftime("%d/%m/%Y")
+        elif re.match(r"^\d{4}-\d{2}-\d{2}$", cur_date_txt):
+            date_str = sched_dt.strftime("%Y-%m-%d")
+        else:
+            pt_months = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"]
+            en_months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+            if " de " in cur_date_txt.lower():
+                date_str = f"{sched_dt.day} de {pt_months[sched_dt.month - 1]}. de {sched_dt.year}"
+            else:
+                date_str = f"{en_months[sched_dt.month - 1]} {sched_dt.day}, {sched_dt.year}"
+        time_str = sched_dt.strftime("%H:%M")
+
+        date_input.click(timeout=5000)
+        page.keyboard.press("Control+A")
+        page.keyboard.insert_text(date_str)
+        page.keyboard.press("Enter")
+        page.wait_for_timeout(400)
+
+        time_input.click(timeout=5000)
+        page.keyboard.press("Control+A")
+        page.keyboard.insert_text(time_str)
+        page.keyboard.press("Enter")
+        page.keyboard.press("Tab")
+        page.wait_for_timeout(500)
+        steps.append(f"agendamento preenchido no YouTube Studio: {date_str} {time_str}")
 
     # 6. Aguarda transferencia de bytes (Enviando XX%) terminar e #done-button ficar habilitado
     done_btn = scope.locator("#done-button").first
@@ -2295,6 +2380,7 @@ def _interact_browser_flow(
     video_file: Optional[Path],
     dry_run: bool,
     steps: List[str],
+    job: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Executa os passos de DOM no perfil persistente e respeita a trava de ensaio (dry_run)."""
     caption = str(payload.get("caption") or payload.get("description") or payload.get("title") or "").strip()
@@ -2522,7 +2608,7 @@ def _interact_browser_flow(
             steps.append("TRAVA DE ENSAIO ATIVA: tela do YouTube Studio validada sem arquivo local")
             return {"ok": True, "dryRun": True, "ready": file_input.count() > 0 or create_btn.count() > 0}
 
-        return _complete_youtube_studio_wizard(page=page, payload=payload, dry_run=dry_run, steps=steps)
+        return _complete_youtube_studio_wizard(page=page, payload=payload, dry_run=dry_run, steps=steps, job=job)
 
     # Acoes de archive / set_privacy no navegador (TikTok, Facebook, YouTube)
     if action in ("archive", "set_privacy"):
@@ -2867,6 +2953,7 @@ def execute_browser_job(
                 video_file=video_file,
                 dry_run=dry_run,
                 steps=steps,
+                job=job,
             )
             context.close()
 

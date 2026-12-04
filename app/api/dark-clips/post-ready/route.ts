@@ -35,7 +35,7 @@ export async function GET(req: Request) {
 export async function POST(req: Request) {
   const a = await authUser(req);
   if (a.error) return a.error;
-  const { videoUrl, title, caption, hashtags = [], targetAccounts = [], accountMap, facebookPageId, scheduledAt, dispatchNow = true } = await req.json();
+  const { videoUrl, title, caption, hashtags = [], targetAccounts = [], accountMap, facebookPageId, scheduledAt, publishAt, dispatchNow = true } = await req.json();
   if (!isValidVideoUrl(videoUrl)) return NextResponse.json({ success: false, error: 'videoUrl inválido (use /api/storage/<arquivo>.mp4)' }, { status: 400 });
   const targets = (targetAccounts as string[]).map((t) => String(t).trim().toLowerCase()).filter(Boolean);
   if (!targets.length) return NextResponse.json({ success: false, error: 'targetAccounts vazio' }, { status: 400 });
@@ -47,6 +47,7 @@ export async function POST(req: Request) {
     remodel_data: {
       source: 'post-ready', post_caption: caption, hashtags,
       facebook_page_id: facebookPageId, selected_accounts_by_platform: accountMap, dispatch_now: Boolean(dispatchNow),
+      ...(publishAt ? { publish_at: String(publishAt) } : {}),
     },
     scheduled_at: dispatchNow || !scheduledAt ? new Date().toISOString() : new Date(scheduledAt).toISOString(),
     status: dispatchNow ? 'publishing' : 'scheduled',
