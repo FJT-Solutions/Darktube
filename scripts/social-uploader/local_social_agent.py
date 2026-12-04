@@ -2254,13 +2254,18 @@ def _complete_youtube_studio_wizard(
 
     if sched_dt is not None:
         page.wait_for_timeout(700)
+        pt_months = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"]
+        en_months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        date_trigger = scope.locator(
+            '#datepicker-trigger, #second-container ytcp-dropdown-trigger, ytcp-text-dropdown-trigger:has-text(" de ")'
+        ).first
         date_input = scope.locator(
             'ytcp-date-picker input, #datepicker-trigger input, input[aria-label*="data" i], input[aria-label*="date" i]'
         ).first
         time_input = scope.locator(
-            '#time-of-day-container input, ytcp-time-of-day-picker input, input[aria-label*="hora" i], input[aria-label*="time" i]'
+            '#time-of-day-container input, ytcp-time-of-day-picker input, #second-container input, input[aria-label*="hora" i], input[aria-label*="time" i]'
         ).first
-        if date_input.count() == 0 or time_input.count() == 0:
+        if (date_input.count() == 0 and date_trigger.count() == 0) or time_input.count() == 0:
             shot = SESSIONS_DIR / "yt_debug_schedule.png"
             page.screenshot(path=str(shot), full_page=True)
             return {
@@ -2268,30 +2273,44 @@ def _complete_youtube_studio_wizard(
                 "dryRun": False,
                 "error": f"Campos de data/hora do agendamento nao encontrados no YouTube Studio; print em {shot}",
             }
-        cur_date_txt = ""
-        try:
-            cur_date_txt = (date_input.input_value() or "").strip()
-        except Exception:
-            pass
-        if re.match(r"^\d{2}/\d{2}/\d{4}$", cur_date_txt):
-            date_str = sched_dt.strftime("%d/%m/%Y")
-        elif re.match(r"^\d{4}-\d{2}-\d{2}$", cur_date_txt):
-            date_str = sched_dt.strftime("%Y-%m-%d")
-        else:
-            pt_months = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"]
-            en_months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-            if " de " in cur_date_txt.lower() or "programar" in (scope.inner_text() or "").lower():
-                date_str = f"{sched_dt.day} de {pt_months[sched_dt.month - 1]}. de {sched_dt.year}"
-            else:
-                date_str = f"{en_months[sched_dt.month - 1]} {sched_dt.day}, {sched_dt.year}"
+
+        is_pt_ui = "programar" in (scope.inner_text() or "").lower()
+        date_str = (
+            f"{sched_dt.day} de {pt_months[sched_dt.month - 1]}. de {sched_dt.year}"
+            if is_pt_ui
+            else f"{en_months[sched_dt.month - 1]} {sched_dt.day}, {sched_dt.year}"
+        )
         time_str = sched_dt.strftime("%H:%M")
 
-        date_input.scroll_into_view_if_needed()
-        date_input.click(timeout=5000, force=True)
-        page.keyboard.press("Control+A")
-        page.keyboard.insert_text(date_str)
-        page.keyboard.press("Enter")
-        page.wait_for_timeout(500)
+        if date_input.count() > 0 and date_input.is_visible():
+            cur_date_txt = (date_input.input_value() or "").strip()
+            if re.match(r"^\d{2}/\d{2}/\d{4}$", cur_date_txt):
+                date_str = sched_dt.strftime("%d/%m/%Y")
+            elif re.match(r"^\d{4}-\d{2}-\d{2}$", cur_date_txt):
+                date_str = sched_dt.strftime("%Y-%m-%d")
+            date_input.scroll_into_view_if_needed()
+            date_input.click(timeout=5000, force=True)
+            page.keyboard.press("Control+A")
+            page.keyboard.insert_text(date_str)
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(500)
+        elif date_trigger.count() > 0:
+            trig_txt = (date_trigger.inner_text() or "").strip().lower()
+            expected_prefix_pt = f"{sched_dt.day} de {pt_months[sched_dt.month - 1]}"
+            expected_prefix_en = f"{en_months[sched_dt.month - 1].lower()} {sched_dt.day}"
+            if expected_prefix_pt not in trig_txt and expected_prefix_en not in trig_txt:
+                date_trigger.scroll_into_view_if_needed()
+                date_trigger.click(timeout=5000, force=True)
+                page.wait_for_timeout(500)
+                pop_date_input = page.locator('ytcp-date-picker input').first
+                if pop_date_input.count() > 0:
+                    pop_date_input.click(timeout=4000, force=True)
+                    page.keyboard.press("Control+A")
+                    page.keyboard.insert_text(date_str)
+                    page.keyboard.press("Enter")
+                    page.wait_for_timeout(500)
+                else:
+                    page.keyboard.press("Escape")
 
         time_input.scroll_into_view_if_needed()
         time_input.click(timeout=5000, force=True)
