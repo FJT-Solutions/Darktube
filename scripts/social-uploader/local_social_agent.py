@@ -2174,13 +2174,14 @@ def _complete_youtube_studio_wizard(
     vis_radio = scope.locator(
         f'tp-yt-paper-radio-button[name="{vis_name}"], tp-yt-paper-radio-button#{vis_name.lower()}-radio-button'
     ).first
-    if vis_name == "SCHEDULE":
-        vis_radio = scope.locator(
-            'tp-yt-paper-radio-button#schedule-radio-button, tp-yt-paper-radio-button[name="SCHEDULE"], #schedule-radio-button'
-        ).first
+    vis_step_marker = (
+        scope.locator('#second-container, #second-container-expand-button, tp-yt-paper-radio-button[name="PUBLIC"]').first
+        if vis_name == "SCHEDULE"
+        else vis_radio
+    )
 
     for step_idx in range(6):
-        if vis_radio.count() > 0 and vis_radio.is_visible():
+        if vis_step_marker.count() > 0 and vis_step_marker.is_visible():
             break
         nxt = scope.locator("#next-button").first
         if nxt.count() == 0 or not nxt.is_visible():
@@ -2195,34 +2196,61 @@ def _complete_youtube_studio_wizard(
         page.wait_for_timeout(1500)
 
     # 5. Seleciona obrigatoriamente a visibilidade (PUBLIC por padrao, ou SCHEDULE quando agendado)
-    if vis_radio.count() == 0 or not vis_radio.is_visible():
-        shot = SESSIONS_DIR / "yt_debug_visibility.png"
-        page.screenshot(path=str(shot), full_page=True)
-        return {
-            "ok": False,
-            "dryRun": False,
-            "error": f"Etapa de Visibilidade ('{vis_name}') nao encontrada no YouTube Studio; print em {shot}",
-        }
-
-    vis_radio.scroll_into_view_if_needed()
-    if vis_radio.get_attribute("aria-checked") != "true":
+    if vis_name == "SCHEDULE":
+        if vis_step_marker.count() == 0 or not vis_step_marker.is_visible():
+            shot = SESSIONS_DIR / "yt_debug_visibility.png"
+            page.screenshot(path=str(shot), full_page=True)
+            return {
+                "ok": False,
+                "dryRun": False,
+                "error": f"Etapa de Visibilidade ('{vis_name}') nao encontrada no YouTube Studio; print em {shot}",
+            }
+        sched_toggle = scope.locator(
+            '#second-container-expand-button, #second-container, tp-yt-paper-radio-button#schedule-radio-button, tp-yt-paper-radio-button[name="SCHEDULE"]'
+        ).first
+        sched_toggle.scroll_into_view_if_needed()
         try:
-            vis_radio.click(timeout=6000, force=True)
+            sched_toggle.click(timeout=6000, force=True)
         except Exception:
-            pass
+            sched_toggle.evaluate("el => el.click()")
         page.wait_for_timeout(600)
-    if vis_radio.get_attribute("aria-checked") != "true":
-        vis_radio.evaluate("el => { const t = el.querySelector('#radioContainer') || el; t.click(); }")
-        page.wait_for_timeout(600)
-    if vis_radio.get_attribute("aria-checked") != "true":
-        shot = SESSIONS_DIR / "yt_debug_visibility_check.png"
-        page.screenshot(path=str(shot), full_page=True)
-        return {
-            "ok": False,
-            "dryRun": False,
-            "error": f"Nao consegui selecionar a visibilidade '{vis_name}' no YouTube Studio; print em {shot}",
-        }
-    steps.append(f"visibilidade selecionada no YouTube Studio: {vis_name}")
+        sched_radio = scope.locator('tp-yt-paper-radio-button#schedule-radio-button, tp-yt-paper-radio-button[name="SCHEDULE"]').first
+        if sched_radio.count() > 0 and sched_radio.get_attribute("aria-checked") != "true":
+            try:
+                sched_radio.click(timeout=4000, force=True)
+            except Exception:
+                sched_radio.evaluate("el => { const t = el.querySelector('#radioContainer') || el; t.click(); }")
+            page.wait_for_timeout(500)
+        steps.append("expandiu/selecionou Programar (SCHEDULE) no YouTube Studio")
+    else:
+        if vis_radio.count() == 0 or not vis_radio.is_visible():
+            shot = SESSIONS_DIR / "yt_debug_visibility.png"
+            page.screenshot(path=str(shot), full_page=True)
+            return {
+                "ok": False,
+                "dryRun": False,
+                "error": f"Etapa de Visibilidade ('{vis_name}') nao encontrada no YouTube Studio; print em {shot}",
+            }
+
+        vis_radio.scroll_into_view_if_needed()
+        if vis_radio.get_attribute("aria-checked") != "true":
+            try:
+                vis_radio.click(timeout=6000, force=True)
+            except Exception:
+                pass
+            page.wait_for_timeout(600)
+        if vis_radio.get_attribute("aria-checked") != "true":
+            vis_radio.evaluate("el => { const t = el.querySelector('#radioContainer') || el; t.click(); }")
+            page.wait_for_timeout(600)
+        if vis_radio.get_attribute("aria-checked") != "true":
+            shot = SESSIONS_DIR / "yt_debug_visibility_check.png"
+            page.screenshot(path=str(shot), full_page=True)
+            return {
+                "ok": False,
+                "dryRun": False,
+                "error": f"Nao consegui selecionar a visibilidade '{vis_name}' no YouTube Studio; print em {shot}",
+            }
+        steps.append(f"visibilidade selecionada no YouTube Studio: {vis_name}")
 
     if sched_dt is not None:
         page.wait_for_timeout(700)
@@ -2240,7 +2268,11 @@ def _complete_youtube_studio_wizard(
                 "dryRun": False,
                 "error": f"Campos de data/hora do agendamento nao encontrados no YouTube Studio; print em {shot}",
             }
-        cur_date_txt = (date_input.input_value() or "").strip()
+        cur_date_txt = ""
+        try:
+            cur_date_txt = (date_input.input_value() or "").strip()
+        except Exception:
+            pass
         if re.match(r"^\d{2}/\d{2}/\d{4}$", cur_date_txt):
             date_str = sched_dt.strftime("%d/%m/%Y")
         elif re.match(r"^\d{4}-\d{2}-\d{2}$", cur_date_txt):
@@ -2248,23 +2280,25 @@ def _complete_youtube_studio_wizard(
         else:
             pt_months = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"]
             en_months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-            if " de " in cur_date_txt.lower():
+            if " de " in cur_date_txt.lower() or "programar" in (scope.inner_text() or "").lower():
                 date_str = f"{sched_dt.day} de {pt_months[sched_dt.month - 1]}. de {sched_dt.year}"
             else:
                 date_str = f"{en_months[sched_dt.month - 1]} {sched_dt.day}, {sched_dt.year}"
         time_str = sched_dt.strftime("%H:%M")
 
-        date_input.click(timeout=5000)
+        date_input.scroll_into_view_if_needed()
+        date_input.click(timeout=5000, force=True)
         page.keyboard.press("Control+A")
         page.keyboard.insert_text(date_str)
         page.keyboard.press("Enter")
-        page.wait_for_timeout(400)
+        page.wait_for_timeout(500)
 
-        time_input.click(timeout=5000)
+        time_input.scroll_into_view_if_needed()
+        time_input.click(timeout=5000, force=True)
         page.keyboard.press("Control+A")
         page.keyboard.insert_text(time_str)
         page.keyboard.press("Enter")
-        page.keyboard.press("Tab")
+        page.keyboard.press("Escape")
         page.wait_for_timeout(500)
         steps.append(f"agendamento preenchido no YouTube Studio: {date_str} {time_str}")
 
@@ -2331,6 +2365,7 @@ def _complete_youtube_studio_wizard(
         share_or_proc = page.locator(
             "ytcp-video-share-dialog, ytcp-uploads-still-processing-dialog, "
             'tp-yt-paper-dialog:has-text("Vídeo publicado"), tp-yt-paper-dialog:has-text("Video published"), '
+            'tp-yt-paper-dialog:has-text("Vídeo programado"), tp-yt-paper-dialog:has-text("Video scheduled"), '
             'tp-yt-paper-dialog:has-text("Ainda processando"), tp-yt-paper-dialog:has-text("Still processing")'
         ).first
         if share_or_proc.count() > 0 and share_or_proc.is_visible():
