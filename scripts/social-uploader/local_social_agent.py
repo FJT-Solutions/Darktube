@@ -2317,7 +2317,7 @@ def _complete_youtube_studio_wizard(
         page.keyboard.press("Control+A")
         page.keyboard.insert_text(time_str)
         page.keyboard.press("Enter")
-        page.keyboard.press("Escape")
+        page.keyboard.press("Tab")
         page.wait_for_timeout(500)
         steps.append(f"agendamento preenchido no YouTube Studio: {date_str} {time_str}")
 
