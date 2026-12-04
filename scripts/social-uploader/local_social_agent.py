@@ -2274,7 +2274,7 @@ def _complete_youtube_studio_wizard(
                 "error": f"Campos de data/hora do agendamento nao encontrados no YouTube Studio; print em {shot}",
             }
 
-        is_pt_ui = "programar" in (scope.inner_text() or "").lower()
+        is_pt_ui = "programar" in ((page.locator("body").inner_text() or "").lower())
         date_str = (
             f"{sched_dt.day} de {pt_months[sched_dt.month - 1]}. de {sched_dt.year}"
             if is_pt_ui
