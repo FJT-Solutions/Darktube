@@ -11,6 +11,7 @@ import { pool } from '@/lib/db-client';
 import { logger } from '@/lib/logger';
 import { getUserApiKey } from '@/lib/database';
 import { getYtDlpPath } from '@/lib/video-capture';
+import { affinity, autocompleteQueries, expandQueries, recordQueryResult, refreshMemory, reuseRisk, suggestSources, transformGate } from '@/lib/dark-clips-miner-adaptive';
 
 const execFileP = promisify(execFile);
 
@@ -55,6 +56,8 @@ export interface MinedCandidate {
   comments: number;
   duration_sec: number;
   age_days: number | null;
+  /** Channel that published the clip (when the source exposes it). */
+  uploader?: string;
 }
 
 let tablesReady = false;
@@ -265,6 +268,7 @@ function fromYtdlp(v: any, platform: MinedPlatform, sourceHandle: string): Mined
     comments: Number(v.comment_count || 0),
     duration_sec: Math.round(Number(v.duration || 0)),
     age_days: ageFrom(v.timestamp, v.upload_date),
+    uploader: String(v.uploader_id || v.channel || v.uploader || '') || undefined,
   };
 }
 
@@ -365,6 +369,7 @@ export interface MinerRunReport {
   inserted: number;
   rendered: { url: string; postId?: string; videoUrl?: string; error?: string }[];
   sourceErrors: { source: string; error: string }[];
+  adaptive?: { expandedQueries: string[]; blockedReuse: number; suggestedSources: string[]; memoryTokens: number };
   top: { url: string; views: number; engagement: string | null; score: number; status: string }[];
 }
 
@@ -399,9 +404,22 @@ export async function runMiner(idOrName: string, opts: { render?: boolean; maxRe
         report.sourceErrors.push({ source: `${src.platform}:${src.handle}`, error: err.message });
       }
     }
-    for (const term of miner.search_terms) {
+    const mem = await refreshMemory(miner).catch(() => null);
+    const expanded = mem ? expandQueries(miner, mem) : [];
+    if (mem && miner.search_terms[0]) {
+      for (const q of await autocompleteQueries(miner.search_terms[0], 2)) {
+        const st = mem.query.get(q);
+        if (!expanded.includes(q) && !miner.search_terms.includes(q) && !(st && st.zero >= 3)) expanded.push(q);
+      }
+    }
+    const queryHits = new Map<string, number>();
+    const searchCands: MinedCandidate[] = [];
+    for (const term of [...miner.search_terms, ...expanded]) {
       try {
-        all.push(...(await collectYouTubeSearch(term, limit)));
+        const got = await collectYouTubeSearch(term, limit);
+        searchCands.push(...got);
+        for (const g of got) if (!rejectReason(g, miner) && !reuseRisk(g)) queryHits.set(term, (queryHits.get(term) || 0) + 1);
+        all.push(...got);
       } catch (err: any) {
         report.sourceErrors.push({ source: `busca:${term}`, error: err.message });
       }
@@ -424,10 +442,12 @@ export async function runMiner(idOrName: string, opts: { render?: boolean; maxRe
 
     report.collected = all.length;
     const seen = new Set<string>();
+    let blockedReuse = 0;
     for (const c of all) {
       if (seen.has(c.url)) continue;
       seen.add(c.url);
       if (rejectReason(c, miner)) continue;
+      if (reuseRisk(c)) { blockedReuse++; continue; }
       report.qualified++;
       const eng = engagementOf(c);
       const { rows } = await pool.query(
@@ -438,9 +458,15 @@ export async function runMiner(idOrName: string, opts: { render?: boolean; maxRe
            views = EXCLUDED.views, likes = EXCLUDED.likes, comments = EXCLUDED.comments,
            engagement = EXCLUDED.engagement, score = EXCLUDED.score, updated_at = NOW()
          RETURNING (xmax = 0) AS inserted`,
-        [miner.id, c.platform, c.url, c.source_handle, c.title, c.views, c.likes, c.comments, eng, c.duration_sec || null, c.age_days, scoreOf(c, miner)]
+        [miner.id, c.platform, c.url, c.source_handle, c.title, c.views, c.likes, c.comments, eng, c.duration_sec || null, c.age_days, Math.round(scoreOf(c, miner) * (mem ? affinity(c, mem) : 1))]
       );
       if (rows[0]?.inserted) report.inserted++;
+    }
+
+    if (mem) {
+      for (const q of [...miner.search_terms.slice(0, 0), ...expanded]) await recordQueryResult(miner.id, q, queryHits.get(q) || 0).catch(() => {});
+      const suggested = await suggestSources(miner.id, searchCands.filter((c) => !rejectReason(c, miner)), miner.sources.map((s) => s.handle)).catch(() => [] as string[]);
+      report.adaptive = { expandedQueries: expanded, blockedReuse, suggestedSources: suggested, memoryTokens: mem.token.size };
     }
 
     const shouldRender = opts.render ?? miner.auto_render;
@@ -486,6 +512,10 @@ export async function runMiner(idOrName: string, opts: { render?: boolean; maxRe
 
 /** Renders one mined candidate with the miner's layout and posting defaults. */
 export async function renderCandidate(miner: DarkClipMiner, cand: any) {
+  const gate = transformGate(miner);
+  if (gate) return { url: cand.url, error: `Render bloqueado: ${gate}` };
+  const risk = reuseRisk({ title: cand.title || '', uploader: cand.source_handle } as any);
+  if (risk) return { url: cand.url, error: `Render bloqueado: ${risk}` };
   await pool.query(`UPDATE public.dark_clips_mined SET status = 'rendering', error_message = NULL, updated_at = NOW() WHERE id = $1`, [cand.id]);
   try {
     const { renderDarkClipMcp } = await import('@/lib/mcp/darktube-tools');
