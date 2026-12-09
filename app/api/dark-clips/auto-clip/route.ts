@@ -35,9 +35,19 @@ export async function POST(req: NextRequest) {
 
     const startSec = Number(body?.startSec) || 0;
     const endSec = Math.max(startSec + 5, Number(body?.endSec) || startSec + 28);
-    const layout = body?.layout === 'split_screen' ? 'split_screen' : 'vertical_center';
+    const layout =
+      body?.layout === 'clipper_v4'
+        ? 'clipper_v4'
+        : body?.layout === 'split_screen'
+          ? 'split_screen'
+          : 'vertical_center';
     const commentIntroText = body?.commentIntroText ? String(body.commentIntroText) : undefined;
     const gameplayUrl = body?.gameplayUrl ? String(body.gameplayUrl) : undefined;
+    const elevenModelId = body?.elevenModelId ? String(body.elevenModelId).trim() : undefined;
+    const elevenStability =
+      body?.elevenStability !== undefined && body?.elevenStability !== null && body?.elevenStability !== ''
+        ? Number(body.elevenStability)
+        : undefined;
     const title = String(body?.title || `Corte Viral ${Math.round(startSec)}s–${Math.round(endSec)}s`).slice(0, 120);
 
     let voiceProvider: VoiceProviderChoice | undefined;
@@ -78,6 +88,8 @@ export async function POST(req: NextRequest) {
           voiceId,
           voiceName,
           audioPathOrUrl,
+          elevenModelId,
+          elevenStability,
           title,
           onProgress,
         });

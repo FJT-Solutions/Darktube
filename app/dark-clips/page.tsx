@@ -46,7 +46,8 @@ import {
   History,
   Pause,
   PlayCircle,
-  ListOrdered
+  ListOrdered,
+  Zap
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -184,6 +185,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { DarkClipsPreviewPlayer } from "@/components/dark-clips-player";
+import { DarkClipsClipperTab } from "@/components/dark-clips-clipper-tab";
 import { DarkClip, DarkClipPreset, DarkClipPost, BlotatoAccount, DarkClipArrowItem } from "@/lib/types";
 import { getBlotatoAccountsAction } from "@/app/actions";
 import { toast } from "sonner";
@@ -231,8 +233,8 @@ function isValidVideoUrl(url?: string | null): boolean {
 }
 
 export default function DarkClipsPage() {
-  // Main Tab Navigation: "modeler" (🎨 Layout & Templates) | "creation" (🎬 Criação & Clipes)
-  const [activeTab, setActiveTab] = useState<"modeler" | "creation">("modeler");
+  // Main Tab Navigation: "modeler" (🎨 Layout & Templates) | "creation" (🎬 Criação & Clipes) | "clipper" (⚡ Clipper Piloto v4)
+  const [activeTab, setActiveTab] = useState<"modeler" | "creation" | "clipper">("modeler");
   
   // Data States
   const [clips, setClips] = useState<DarkClip[]>([]);
@@ -1754,9 +1756,9 @@ export default function DarkClipsPage() {
 
         </div>
 
-        {/* ── Main Tab Navigation: Layouts vs Criação ── */}
+        {/* ── Main Tab Navigation: Layouts vs Criação vs Clipper Piloto v4 ── */}
         <Tabs value={activeTab} onValueChange={(v: any) => setActiveTab(v)} className="space-y-6 min-w-0 max-w-full">
-          <TabsList className="bg-secondary/20 p-1 border border-border/50 rounded-xl grid grid-cols-2 w-full max-w-md min-h-10">
+          <TabsList className="bg-secondary/20 p-1 border border-border/50 rounded-xl grid grid-cols-3 w-full max-w-2xl min-h-10">
             <TabsTrigger value="modeler" className="gap-1.5 sm:gap-2 text-[11px] sm:text-xs data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-bold truncate">
               <Sliders className="h-3.5 w-3.5" />
               🎨 Layout & Templates 9:16
@@ -1764,6 +1766,10 @@ export default function DarkClipsPage() {
             <TabsTrigger value="creation" className="gap-1.5 sm:gap-2 text-[11px] sm:text-xs data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-bold truncate">
               <Video className="h-3.5 w-3.5" />
               🎬 Criação & Clipes ({clips.length})
+            </TabsTrigger>
+            <TabsTrigger value="clipper" className="gap-1.5 sm:gap-2 text-[11px] sm:text-xs data-[state=active]:bg-amber-500 data-[state=active]:text-black font-bold truncate">
+              <Zap className="h-3.5 w-3.5" />
+              ⚡ Clipper Piloto v4
             </TabsTrigger>
           </TabsList>
 
@@ -5771,6 +5777,13 @@ export default function DarkClipsPage() {
               </div>
 
             </div>
+          </TabsContent>
+
+          {/* ══════════════════════════════════════════════════════════
+              ABA 3: CLIPPER PILOTO V4 (DUAL-ZOOM + ELEVEN V3 + AUTO-POST)
+          ══════════════════════════════════════════════════════════ */}
+          <TabsContent value="clipper" className="space-y-6 min-w-0 max-w-full">
+            <DarkClipsClipperTab />
           </TabsContent>
 
         </Tabs>

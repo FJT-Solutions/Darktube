@@ -17,7 +17,7 @@ const here = dirname(fileURLToPath(import.meta.url))
 const DIR = process.env.CUTS_DIR || join(homedir(), 'darktube-cuts')
 const FFMPEG = process.env.FFMPEG_CMD || 'ffmpeg'
 const COOKIES_FILE = [process.env.YTDLP_COOKIES, join(DIR, 'cookies.txt')].find((p) => p && existsSync(p))
-const COOKIES_BROWSER = process.env.YTDLP_COOKIES_BROWSER || (!COOKIES_FILE && existsSync(join(process.env.LOCALAPPDATA || '', 'Vivaldi', 'User Data')) ? 'vivaldi' : '')
+const COOKIES_BROWSER = process.env.YTDLP_COOKIES_BROWSER || ''
 const YTDLP = [
   'python', '-m', 'yt_dlp',
   '--js-runtimes', `node:${process.execPath}`,

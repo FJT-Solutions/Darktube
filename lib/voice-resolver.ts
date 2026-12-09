@@ -75,6 +75,12 @@ export interface ResolveVoiceInput {
   speed?: number;
   /** Edge TTS pitch shift, e.g. '-20Hz' (older/deeper character voices) */
   pitch?: string;
+  /** ElevenLabs model override (e.g. 'eleven_v3' for Piloto v4 expressive narration) */
+  elevenModelId?: string;
+  /** ElevenLabs stability (auto-snapped to 0.0 | 0.5 | 1.0 when model is 'eleven_v3') */
+  elevenStability?: number;
+  /** Optional seed for consistent delivery across narration segments */
+  elevenSeed?: number;
 }
 
 export interface ResolveVoiceResult {
@@ -284,36 +290,63 @@ async function synthesizeElevenLabs(
   apiKey: string,
   voiceId: string,
   speed: number,
-  outMp3: string
+  outMp3: string,
+  opts?: { modelId?: string; stability?: number; seed?: number; language?: string }
 ): Promise<{ durationSec: number; words: VoiceWord[] }> {
-  const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}/with-timestamps`, {
+  const modelId = opts?.modelId || 'eleven_multilingual_v2';
+  const isV3 = modelId === 'eleven_v3';
+  const rawStability = typeof opts?.stability === 'number' && Number.isFinite(opts.stability)
+    ? opts.stability
+    : isV3
+      ? 0.0
+      : 0.48;
+  const stability = isV3
+    ? ([0.0, 0.5, 1.0] as const).reduce((best, cur) => (Math.abs(cur - rawStability) < Math.abs(best - rawStability) ? cur : best), 0.0)
+    : Math.max(0, Math.min(1, rawStability));
+
+  const payload: Record<string, unknown> = {
+    text,
+    model_id: modelId,
+    voice_settings: isV3
+      ? {
+          stability,
+          similarity_boost: 0.75,
+          use_speaker_boost: true,
+        }
+      : {
+          stability,
+          similarity_boost: 0.78,
+          speed: Math.max(0.7, Math.min(1.2, speed)),
+        },
+  };
+  if (isV3 && opts?.language) {
+    payload.language_code = opts.language.toLowerCase().slice(0, 2);
+  }
+  if (typeof opts?.seed === 'number' && Number.isFinite(opts.seed)) {
+    payload.seed = Math.round(opts.seed);
+  }
+
+  const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}/with-timestamps?output_format=mp3_44100_128`, {
     method: 'POST',
     headers: {
       'xi-api-key': apiKey,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      text,
-      model_id: 'eleven_multilingual_v2',
-      voice_settings: {
-        stability: 0.48,
-        similarity_boost: 0.78,
-        speed: Math.max(0.7, Math.min(1.2, speed)),
-      },
-    }),
+    body: JSON.stringify(payload),
     signal: AbortSignal.timeout(90_000),
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(`ElevenLabs falhou (${res.status}): ${errText.slice(0, 180)}`);
+    throw new Error(`ElevenLabs HTTP ${res.status}: ${errText.slice(0, 400)}`);
   }
   const data = await res.json();
   if (!data?.audio_base64) throw new Error('ElevenLabs não retornou áudio base64.');
   fs.writeFileSync(outMp3, Buffer.from(data.audio_base64, 'base64'));
   const info = await probe(outMp3);
   const durationSec = Math.max(1, +(info.duration || 0).toFixed(3));
-  const aligned = data.alignment ? alignmentToWords(text, data.alignment) : [];
-  return { durationSec, words: aligned.length ? aligned : proportionalWords(text, durationSec) };
+  const captionSafeText = text.replace(/\[[^\]]+\]\s*/g, '').trim();
+  const aligned = data.alignment ? alignmentToWords(captionSafeText || text, data.alignment) : [];
+  return { durationSec, words: aligned.length ? aligned : proportionalWords(captionSafeText || text, durationSec) };
 }
 
 async function synthesizeOpenAiTts(
@@ -588,7 +621,12 @@ export async function resolveVoiceWithTimestamps(input: ResolveVoiceInput): Prom
       throw new Error('Chave da ElevenLabs não configurada em /credentials. Não há fallback automático.');
     }
     const chosenVoice = String(input.voiceId || '').trim();
-    const res = await synthesizeElevenLabs(text, elevenKey, chosenVoice, speed, outMp3);
+    const res = await synthesizeElevenLabs(text, elevenKey, chosenVoice, speed, outMp3, {
+      modelId: input.elevenModelId,
+      stability: input.elevenStability,
+      seed: input.elevenSeed,
+      language: lang,
+    });
     return {
       audioPath: outMp3,
       durationSec: res.durationSec,

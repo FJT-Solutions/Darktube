@@ -46,10 +46,23 @@ export async function whisperWords(video, opts = {}) {
   if (opts.prompt) fd.append('prompt', String(opts.prompt).slice(0, 800))
   fd.append('response_format', 'verbose_json')
   fd.append('timestamp_granularities[]', 'word')
+  fd.append('timestamp_granularities[]', 'segment')
   const r = await fetch('https://api.openai.com/v1/audio/transcriptions', { method: 'POST', headers: { authorization: `Bearer ${key}` }, body: fd })
   rmSync(mp3, { force: true })
   if (!r.ok) throw new Error(`whisper ${r.status}`)
-  return (await r.json()).words || []
+  const data = await r.json()
+  const HALLUCINATION = /(t[ií]tulos?\s+e\s+legendas|legendas?\s+(pela|por|em)|portugu[eê]s\s*(do\s*)?brasil|obrigado\s+por\s+assistir|inscreva-se\s+no\s+canal|amara\.org|subtitles?\s+by|tradu[cç][aã]o\s+e\s+revis[aã]o|se\s+inscreva\s+e\s+deixe)/i
+  const badSegs = (data.segments || []).filter((s) =>
+    (s.no_speech_prob ?? 0) > 0.62 ||
+    (s.avg_logprob ?? 0) < -1.15 ||
+    HALLUCINATION.test(s.text || '')
+  )
+  const words = (data.words || []).filter((w) => {
+    const mid = (Number(w.start) + Number(w.end)) / 2
+    if (badSegs.some((s) => mid >= s.start - 0.05 && mid <= s.end + 0.05)) return false
+    return !HALLUCINATION.test(w.word || '')
+  })
+  return words
 }
 
 const ts = (s) => {

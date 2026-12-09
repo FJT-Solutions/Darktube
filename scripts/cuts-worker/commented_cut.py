@@ -100,11 +100,17 @@ def one_track(lines):
 ass = one_track(ass)
 open(os.path.join(tmp, 'base.ass'), 'w', encoding='utf-8').write('\n'.join(ass) + '\n')
 cam = plan.get('cam')
-camv = (f'[a]crop={even(cam[2])}:{even(cam[3])}:{even(cam[0])}:{even(cam[1])},scale=1080:700:force_original_aspect_ratio=increase,crop=1080:700[cam]'
-        if cam else '[a]scale=1080:700:force_original_aspect_ratio=increase,crop=1080:700[cam]')
+if cam:
+    # Inset 4% on each side of the detected webcam box to avoid game border/gap bleeding above the yellow divider
+    ix, iy = int(cam[2] * 0.04), int(cam[3] * 0.05)
+    cx, cy, cw, ch = even(cam[0] + ix), even(cam[1] + iy), even(cam[2] - 2 * ix), even(cam[3] - 2 * iy)
+    camv = f'[a]crop={cw}:{ch}:{cx}:{cy},scale=1080:700:force_original_aspect_ratio=increase,crop=1080:700[cam]'
+else:
+    camv = '[a]scale=1080:700:force_original_aspect_ratio=increase,crop=1080:700[cam]'
+fc_no_line = f'[0:v]fps={FPS},split[a][b];{camv};[b]scale=-2:1220,crop=1080:1220[game];[cam][game]vstack[v]'
 fc = f'[0:v]fps={FPS},split[a][b];{camv};[b]scale=-2:1220,crop=1080:1220[game];[cam][game]vstack,drawbox=y=696:w=iw:h=8:color=0xFFE600:t=fill,ass=base.ass[v]'
 base = os.path.join(tmp, 'base.mp4')
-fc_clean = fc.replace(',ass=base.ass', '')  # pause frames come from the layout without the live captions
+fc_clean = fc_no_line  # pause frames are grabbed without captions or yellow line; line is drawn AFTER zoompan so it stays locked at y=696
 if not (os.path.exists(base) and plan.get('reuse_base')): run(['ffmpeg', '-y', '-i', os.path.join(work, 'raw.mp4'), '-filter_complex', fc, '-map', '[v]', '-map', '0:a',
      '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11', *VENC, *AENC, base], cwd=tmp)
 
@@ -112,13 +118,20 @@ if not (os.path.exists(base) and plan.get('reuse_base')): run(['ffmpeg', '-y', '
 # 2) narration with word timings -> 3-word captions, yellow highlight on the spoken word
 def eleven(text, mp3):
     # eleven_v3 settings from 03-Arquitetura_e_Decisoes/ElevenLabs_Guia_pt-BR.md; audio tags like [excited] are spoken cues, not captions
-    import base64, re, urllib.request
-    body = json.dumps({'text': text, 'model_id': plan.get('model', 'eleven_v3'), 'language_code': 'pt',
-                       'voice_settings': {'stability': plan.get('stability', 0.4), 'similarity_boost': 0.75, 'use_speaker_boost': True},
+    import base64, re, urllib.error, urllib.request
+    model_id = plan.get('model', 'eleven_v3')
+    raw_stab = float(plan.get('stability', 0.5))
+    stab = min((0.0, 0.5, 1.0), key=lambda v: abs(v - raw_stab)) if model_id == 'eleven_v3' else raw_stab
+    body = json.dumps({'text': text, 'model_id': model_id, 'language_code': 'pt',
+                       'voice_settings': {'stability': stab, 'similarity_boost': 0.75, 'use_speaker_boost': True},
                        'seed': plan.get('seed', 4242)}).encode()  # same seed on every segment keeps the delivery consistent across parts
     req = urllib.request.Request(f'https://api.elevenlabs.io/v1/text-to-speech/{plan["voice"]}/with-timestamps?output_format=mp3_44100_128',
                                  body, {'xi-api-key': os.environ['ELEVENLABS_API_KEY'], 'Content-Type': 'application/json'})
-    r = json.load(urllib.request.urlopen(req, timeout=120))
+    try:
+        r = json.load(urllib.request.urlopen(req, timeout=120))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode('utf-8', 'replace')[:600]
+        raise SystemExit(f'ElevenLabs HTTP {e.code}: {detail}')
     open(mp3, 'wb').write(base64.b64decode(r['audio_base64']))
     al = r['alignment']; chars, st0, en0 = al['characters'], al['character_start_times_seconds'], al['character_end_times_seconds']
     words, cur, cs, ce, tag = [], '', 0, 0, False
@@ -152,13 +165,16 @@ def narr_ass(words, total, title):
     return ASS_HEAD + '\n'.join(ev) + '\n'
 
 
-print('@@progress 1/4\n[2/4] gerando a narracao (Edge) e as pausas com blur', flush=True)
+eng_label = 'ElevenLabs' if plan.get('engine') == 'eleven' else 'Edge'
+print(f'@@progress 1/4\n[2/4] gerando a narracao ({eng_label}) e as pausas com blur', flush=True)
 parts, bdur = [], dur(base)
 for i, seg in enumerate(plan['segments']):
     p = os.path.join(tmp, f'p{i:02d}.mp4')
     if 'clip' in seg:
         a, b = seg['clip']; b = min(b, bdur)
-        run(['ffmpeg', '-y', '-ss', f'{a:.3f}', '-to', f'{b:.3f}', '-i', base, *VENC, *AENC, p])
+        cdur = max(0.1, b - a)
+        af = f'afade=t=in:st=0:d=0.04,afade=t=out:st={max(0, cdur - 0.04):.3f}:d=0.04'
+        run(['ffmpeg', '-y', '-ss', f'{a:.3f}', '-to', f'{b:.3f}', '-i', base, '-af', af, *VENC, *AENC, p])
     else:
         mp3 = os.path.join(tmp, f'n{i:02d}.mp3')
         cache = mp3[:-4] + '.json'  # reuse an approved take when the line did not change, so a caption-only fix keeps the same voice
@@ -167,15 +183,24 @@ for i, seg in enumerate(plan['segments']):
         else:
             words = eleven(seg['say'], mp3) if plan.get('engine') == 'eleven' else asyncio.run(tts(seg['say'], mp3))
             json.dump({'say': seg['say'], 'engine': plan.get('engine'), 'words': words}, open(cache, 'w', encoding='utf-8'), ensure_ascii=False)
-        total = dur(mp3) + 0.35
+        total = dur(mp3) + 0.22
         png = os.path.join(tmp, f'f{i:02d}.png')
         run(['ffmpeg', '-y', '-ss', f'{min(seg.get("at", 0), bdur - 0.1):.3f}', '-i', os.path.join(work, 'raw.mp4'), '-filter_complex', fc_clean, '-map', '[v]', '-frames:v', '1', png], cwd=tmp)
         open(os.path.join(tmp, f'n{i:02d}.ass'), 'w', encoding='utf-8').write(narr_ass(words, total, seg.get('tag')))
-        # freeze the frame, blur it, darken a bit, slow push-in so the pause never looks dead
-        vf = (f'scale=1080:1920,boxblur={plan.get("blur", 10)}:1,eq=brightness=-0.06,zoompan=z=\'if(lt(on,8),1.10-0.0125*on,1+0.0016*(on-8))\':d=1:s=1080x1920:fps={FPS},'
-              f'ass=n{i:02d}.ass')
+        # freeze the frame, blur & zoom webcam (1080x700) and gameplay (1080x1220) INDEPENDENTLY around their own centers
+        # so the seam at y=700 NEVER shifts (zero stripe, zero streamer jump), then lock yellow divider at y=696
+        bval = plan.get("blur", 10)
+        zexpr = "1+0.0018*on"
+        vf_complex = (
+            f'[0:v]scale=1080:1920,split[zt][zb];'
+            f'[zt]crop=1080:700:0:0,boxblur={bval}:1,eq=brightness=-0.06,'
+            f'zoompan=z=\'{zexpr}\':x=\'iw/2-(iw/zoom/2)\':y=\'ih/2-(ih/zoom/2)\':d=1:s=1080x700:fps={FPS}[top];'
+            f'[zb]crop=1080:1220:0:700,boxblur={bval}:1,eq=brightness=-0.06,'
+            f'zoompan=z=\'{zexpr}\':x=\'iw/2-(iw/zoom/2)\':y=\'ih/2-(ih/zoom/2)\':d=1:s=1080x1220:fps={FPS}[bot];'
+            f'[top][bot]vstack,drawbox=y=696:w=iw:h=8:color=0xFFE600:t=fill,ass=n{i:02d}.ass[v]'
+        )
         run(['ffmpeg', '-y', '-loop', '1', '-framerate', FPS, '-t', f'{total:.3f}', '-i', os.path.basename(png), '-i', os.path.basename(mp3),
-             '-filter_complex', f'[0:v]{vf}[v];[1:a]apad,atrim=0:{total:.3f},loudnorm=I=-14:TP=-1.5:LRA=11[a]',
+             '-filter_complex', f'{vf_complex};[1:a]apad,atrim=0:{total:.3f},loudnorm=I=-14:TP=-1.5:LRA=11,afade=t=in:st=0:d=0.03,afade=t=out:st={max(0, total - 0.04):.3f}:d=0.04[a]',
              '-map', '[v]', '-map', '[a]', '-t', f'{total:.3f}', *VENC, *AENC, os.path.basename(p)], cwd=tmp)
     parts.append(p)
     print(f'  parte {i + 1}/{len(plan["segments"])} ok ({dur(p):.1f}s)', flush=True)

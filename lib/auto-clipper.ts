@@ -259,7 +259,7 @@ export interface RenderAutoClipInput {
   sourceUrl: string;
   startSec: number;
   endSec: number;
-  layout?: 'vertical_center' | 'split_screen';
+  layout?: 'vertical_center' | 'split_screen' | 'clipper_v4';
   gameplayUrl?: string;
   commentIntroText?: string;
   voiceProvider?: VoiceProviderChoice;
@@ -267,6 +267,8 @@ export interface RenderAutoClipInput {
   voiceId?: string;
   voiceName?: string;
   audioPathOrUrl?: string;
+  elevenModelId?: string;
+  elevenStability?: number;
   title?: string;
   burnCaptions?: boolean;
   onProgress?: (pct: number) => Promise<void> | void;
@@ -277,10 +279,23 @@ export interface RenderAutoClipResult {
   durationSec: number;
   width: number;
   height: number;
-  layoutUsed: 'vertical_center' | 'split_screen';
+  layoutUsed: 'vertical_center' | 'split_screen' | 'clipper_v4';
   hasCommentIntro: boolean;
   renderDurationMs: number;
   renderDurationLabel: string;
+}
+
+function sanitizeSpokenPtBr(raw: string): string {
+  return cleanCaptionText(
+    String(raw || '')
+      .replace(/\b(\d+)\s*(?:secs?|segs?|s)\b/gi, '$1 segundos')
+      .replace(/\b(\d+)\s*mins?\b/gi, '$1 minutos')
+      .replace(/\bNPCs\b/g, 'personagens')
+      .replace(/\bNPC\b/g, 'personagem')
+      .replace(/\(\s*\d{1,2}:\d{2}\s*\)/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+  );
 }
 
 /**
@@ -293,9 +308,14 @@ export async function renderAutoLiveClip(input: RenderAutoClipInput): Promise<Re
   const cookies = buildCookieFile();
 
   const startSec = Math.max(0, Number(input.startSec) || 0);
-  const endSec = Math.max(startSec + 4, Number(input.endSec) || startSec + 25);
+  const endSec = Math.max(startSec + 4, Number(input.endSec) || startSec + 28);
   const clipDur = Math.min(90, endSec - startSec);
-  const layout: 'vertical_center' | 'split_screen' = input.layout === 'split_screen' ? 'split_screen' : 'vertical_center';
+  const layout: 'vertical_center' | 'split_screen' | 'clipper_v4' =
+    input.layout === 'clipper_v4'
+      ? 'clipper_v4'
+      : input.layout === 'split_screen'
+        ? 'split_screen'
+        : 'vertical_center';
 
   try {
     if (input.onProgress) await input.onProgress(10);
@@ -349,9 +369,66 @@ export async function renderAutoLiveClip(input: RenderAutoClipInput): Promise<Re
     }
     if (input.onProgress) await input.onProgress(40);
 
-    // 2. Renderizar layout 9:16 principal (split_screen ou vertical_center com fundo desfocado)
+    // 2. Renderizar layout 9:16 principal (clipper_v4 dual-zoom, split_screen ou vertical_center)
     const verticalClip = path.join(tmpDir, 'clip_916.mp4');
-    if (layout === 'split_screen') {
+    const verticalCleanFrame = path.join(tmpDir, 'clip_916_clean.png');
+    if (layout === 'clipper_v4') {
+      let bottomInputPath: string | null = null;
+      if (input.gameplayUrl) {
+        try {
+          const gp = await resolveInputMedia(input.gameplayUrl, tmpDir, 'gameplay_bg');
+          if (fs.existsSync(gp)) bottomInputPath = gp;
+        } catch {}
+      }
+      if (bottomInputPath) {
+        await runExec(
+          ffmpegBin(),
+          [
+            '-y', '-loglevel', 'error',
+            '-i', sectionPath,
+            '-stream_loop', '-1', '-i', bottomInputPath,
+            '-t', clipDur.toFixed(2),
+            '-filter_complex',
+            '[0:v]fps=30,scale=1080:700:force_original_aspect_ratio=increase,crop=1080:700,setsar=1[cam];[1:v]fps=30,scale=1080:1220:force_original_aspect_ratio=increase,crop=1080:1220,setsar=1[game];[cam][game]vstack,drawbox=y=696:w=iw:h=8:color=0xFFE600:t=fill[v]',
+            '-map', '[v]', '-map', '0:a?',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+            '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11',
+            '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
+            verticalClip,
+          ],
+          { timeout: 180_000, windowsHide: true }
+        );
+      } else {
+        await runExec(
+          ffmpegBin(),
+          [
+            '-y', '-loglevel', 'error',
+            '-i', sectionPath,
+            '-filter_complex',
+            '[0:v]fps=30,split[a][b];[a]scale=1080:700:force_original_aspect_ratio=increase,crop=1080:700,setsar=1[cam];[b]scale=-2:1220,crop=1080:1220,setsar=1[game];[cam][game]vstack,drawbox=y=696:w=iw:h=8:color=0xFFE600:t=fill[v]',
+            '-map', '[v]', '-map', '0:a?',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+            '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11',
+            '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
+            verticalClip,
+          ],
+          { timeout: 180_000, windowsHide: true }
+        );
+      }
+      // Frame limpo sem a linha amarela para o Dual-Zoom independente do bloco comentado
+      await runExec(
+        ffmpegBin(),
+        [
+          '-y', '-loglevel', 'error',
+          '-ss', '0.5',
+          '-i', sectionPath,
+          '-filter_complex',
+          '[0:v]split[a][b];[a]scale=1080:700:force_original_aspect_ratio=increase,crop=1080:700,setsar=1[cam];[b]scale=-2:1220,crop=1080:1220,setsar=1[game];[cam][game]vstack[v]',
+          '-map', '[v]', '-frames:v', '1', verticalCleanFrame,
+        ],
+        { timeout: 60_000, windowsHide: true }
+      ).catch(() => {});
+    } else if (layout === 'split_screen') {
       let bottomInputPath: string | null = null;
       if (input.gameplayUrl) {
         try {
@@ -413,8 +490,8 @@ export async function renderAutoLiveClip(input: RenderAutoClipInput): Promise<Re
 
     if (input.onProgress) await input.onProgress(68);
 
-    // 3. Opcional: Modo Comentário (intro TTS narrada com legenda Zero-Símbolos)
-    const commentClean = cleanCaptionText(input.commentIntroText || '');
+    // 3. Opcional: Modo Comentário (intro TTS narrada com legenda Zero-Símbolos + Dual-Zoom no clipper_v4)
+    const commentClean = sanitizeSpokenPtBr(input.commentIntroText || '');
     let finalMp4 = verticalClip;
     let finalDuration = clipDur;
     let hasCommentIntro = false;
@@ -433,11 +510,19 @@ export async function renderAutoLiveClip(input: RenderAutoClipInput): Promise<Re
         voiceId: input.voiceId,
         voiceName: input.voiceName,
         language: 'pt-BR',
+        elevenModelId: input.elevenModelId || (layout === 'clipper_v4' ? 'eleven_v3' : undefined),
+        elevenStability:
+          typeof input.elevenStability === 'number'
+            ? input.elevenStability
+            : layout === 'clipper_v4'
+              ? 0.0
+              : undefined,
+        elevenSeed: layout === 'clipper_v4' ? 4242 : undefined,
       });
-      const introDur = Math.max(2.2, Math.min(18, voiceRes.durationSec + 0.35));
+      const introDur = Math.max(2.2, Math.min(18, voiceRes.durationSec + 0.25));
       const introMp4 = path.join(tmpDir, 'comment_intro.mp4');
 
-      // Card estilizado usando o primeiro frame borrado do próprio corte
+      // Card estilizado usando o primeiro frame borrado do próprio corte (ou Dual-Zoom independente no clipper_v4)
       const srtPath = path.join(tmpDir, 'intro.srt');
       fs.writeFileSync(
         srtPath,
@@ -446,19 +531,33 @@ export async function renderAutoLiveClip(input: RenderAutoClipInput): Promise<Re
       );
 
       const escapedSrt = srtPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+      const useDualZoom = layout === 'clipper_v4' && fs.existsSync(verticalCleanFrame);
+      const introVideoArgs = useDualZoom
+        ? ['-loop', '1', '-framerate', '30', '-t', introDur.toFixed(2), '-i', verticalCleanFrame]
+        : ['-t', introDur.toFixed(2), '-i', verticalClip];
+      const dualZoomBase =
+        `[0:v]scale=1080:1920,split[zt][zb];` +
+        `[zt]crop=1080:700:0:0,boxblur=5:1,eq=brightness=-0.06,zoompan=z='1+0.0018*on':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x700:fps=30[top];` +
+        `[zb]crop=1080:1220:0:700,boxblur=5:1,eq=brightness=-0.06,zoompan=z='1+0.0018*on':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1220:fps=30[bot];` +
+        `[top][bot]vstack,drawbox=y=696:w=iw:h=8:color=0xFFE600:t=fill`;
+      const introFilterWithSub = useDualZoom
+        ? `${dualZoomBase},subtitles='${escapedSrt}':force_style='FontSize=20,Bold=1,PrimaryColour=&H000AD6FF,OutlineColour=&H00000000,Outline=2,Alignment=2,MarginV=360'[v]`
+        : `[0:v]boxblur=12:4,eq=brightness=-0.28,subtitles='${escapedSrt}':force_style='FontSize=20,Bold=1,PrimaryColour=&H000AD6FF,OutlineColour=&H00000000,Outline=2,Alignment=10'[v]`;
+      const introFilterNoSub = useDualZoom ? `${dualZoomBase}[v]` : '[0:v]boxblur=14:4,eq=brightness=-0.25[v]';
+
       try {
         await runExec(
           ffmpegBin(),
           [
             '-y', '-loglevel', 'error',
-            '-t', introDur.toFixed(2), '-i', verticalClip,
+            ...introVideoArgs,
             '-i', voiceRes.audioPath,
             '-filter_complex',
-            `[0:v]boxblur=12:4,eq=brightness=-0.28,subtitles='${escapedSrt}':force_style='FontSize=20,Bold=1,PrimaryColour=&H000AD6FF,OutlineColour=&H00000000,Outline=2,Alignment=10'[v]`,
-            '-map', '[v]', '-map', '1:a',
-            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p',
+            `${introFilterWithSub};[1:a]apad,atrim=0:${introDur.toFixed(2)},loudnorm=I=-14:TP=-1.5:LRA=11[a]`,
+            '-map', '[v]', '-map', '[a]',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
             '-r', '30', '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
-            '-shortest', introMp4,
+            '-t', introDur.toFixed(2), introMp4,
           ],
           { timeout: 120_000, windowsHide: true }
         );
@@ -468,13 +567,13 @@ export async function renderAutoLiveClip(input: RenderAutoClipInput): Promise<Re
           ffmpegBin(),
           [
             '-y', '-loglevel', 'error',
-            '-t', introDur.toFixed(2), '-i', verticalClip,
+            ...introVideoArgs,
             '-i', voiceRes.audioPath,
-            '-filter_complex', '[0:v]boxblur=14:4,eq=brightness=-0.25[v]',
-            '-map', '[v]', '-map', '1:a',
-            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p',
+            '-filter_complex', `${introFilterNoSub};[1:a]apad,atrim=0:${introDur.toFixed(2)},loudnorm=I=-14:TP=-1.5:LRA=11[a]`,
+            '-map', '[v]', '-map', '[a]',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
             '-r', '30', '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
-            '-shortest', introMp4,
+            '-t', introDur.toFixed(2), introMp4,
           ],
           { timeout: 120_000, windowsHide: true }
         );
