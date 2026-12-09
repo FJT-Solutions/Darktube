@@ -30,6 +30,7 @@ import {
 } from '@/lib/mcp/flow-advanced-tools';
 import { DARKTUBE_SFX_SEARCH_TOOL_SCHEMA, sfxSearchMcp } from '@/lib/mcp/sfx-tools';
 import { DARKCLIP_POST_SCHEMA, DARKCLIPS_MINER_TOOL_SCHEMA, darkClipsMinerMcp } from '@/lib/mcp/darkclips-miner-tools';
+import { DARKTUBE_CLIPPER_TOOL_SCHEMA, clipperMcp } from '@/lib/mcp/clipper-tools';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 900;
@@ -738,6 +739,7 @@ const MCP_TOOLS_MANIFEST = [
   },
   DARKTUBE_SFX_SEARCH_TOOL_SCHEMA,
   DARKCLIPS_MINER_TOOL_SCHEMA,
+  DARKTUBE_CLIPPER_TOOL_SCHEMA,
 ];
 
 export async function GET(req: NextRequest) {
@@ -921,6 +923,9 @@ async function executeTool(name: string, args: any) {
 
     case 'darktube_darkclips_miner':
       return await darkClipsMinerMcp(args);
+
+    case 'darktube_clipper':
+      return await clipperMcp(args);
 
     default:
       throw new Error(`Ferramenta desconhecida: "${name}". Disponíveis: ${MCP_TOOLS_MANIFEST.map((t) => t.name).join(', ')}.`);

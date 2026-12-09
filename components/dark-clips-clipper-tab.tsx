@@ -17,6 +17,7 @@ import {
   Terminal,
   Save,
   Image as ImageIcon,
+  Download,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -340,15 +341,29 @@ export function DarkClipsClipperTab() {
               validação rígida de roteiro JSON e publicação com agendamento automático no YouTube, Facebook e TikTok.
             </p>
           </div>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => fetchData(false)}
-            className="gap-1.5 text-xs"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Atualizar
-          </Button>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              size="sm"
+              variant="default"
+              asChild
+              className="gap-1.5 text-xs bg-emerald-600 hover:bg-emerald-500 text-white"
+              title="Baixa o instalador Windows do Agente Local já com a chave da sua conta inserida (com opção de desinstalar)"
+            >
+              <a href="/api/dark-clips/clipper-v4/installer" download="DarkTube-Agente-Local-Instalador.zip">
+                <Download className="h-3.5 w-3.5" />
+                Baixar Agente Local (Windows)
+              </a>
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => fetchData(false)}
+              className="gap-1.5 text-xs"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Atualizar
+            </Button>
+          </div>
         </CardContent>
       </Card>
 

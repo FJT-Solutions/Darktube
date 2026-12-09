@@ -574,13 +574,149 @@ async function postExisting() {
   log(`@@progress 5/5\nAUTO_OK postado postId=${postId} redes=${networks.join(',')} ${file}`)
 }
 
+async function runAgentLoop() {
+  let localCfg = {}
+  for (const cfgPath of [join(DIR, 'config.json'), join(dirname(process.argv[1]), '..', 'config.json'), join(dirname(process.argv[1]), 'config.json')]) {
+    if (existsSync(cfgPath)) {
+      try { localCfg = JSON.parse(readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, '')); break } catch {}
+    }
+  }
+  const baseUrl = (opt('--base-url') || process.env.DARKTUBE_BASE_URL || localCfg.baseUrl || 'https://darktube.fjt-solutions.com').replace(/\/$/, '')
+  const token = opt('--token') || process.env.DARKTUBE_API_KEY || process.env.DARKTUBE_MCP_SECRET || localCfg.apiKey || ''
+  if (!token) { console.error('AUTO_FAIL defina DARKTUBE_API_KEY (token dtk_... da conta), --token ou config.json'); process.exit(1) }
+  if (!process.env.DARKTUBE_API_KEY) process.env.DARKTUBE_API_KEY = token
+  if (!process.env.DARKTUBE_BASE_URL) process.env.DARKTUBE_BASE_URL = baseUrl
+  const workerId = opt('--worker-id') || `agent_${process.env.COMPUTERNAME || process.env.HOSTNAME || 'local'}`
+  const pollMs = Math.max(2000, Number(opt('--interval-ms') || localCfg.pollIntervalMs || 5000))
+  const once = flag('--once')
+  const endpoint = `${baseUrl}/api/dark-clips/clipper-v4/worker`
+  const headers = { 'content-type': 'application/json', authorization: `Bearer ${token}` }
+
+  const callWorkerApi = async (payload) => {
+    const r = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payload) })
+    const txt = await r.text()
+    let data = {}
+    try { data = JSON.parse(txt) } catch { data = { raw: txt } }
+    if (!r.ok) throw new Error(`HTTP ${r.status}: ${data.error || txt.slice(0, 200)}`)
+    return data
+  }
+
+  log(`[Agente Local] Conectado em ${baseUrl} como "${workerId}" (polling ${pollMs}ms)...`)
+  while (true) {
+    try {
+      const { job } = await callWorkerApi({ action: 'claim', workerId })
+      if (!job) {
+        if (once) { log('[Agente Local] Nenhum job na fila (--once). Encerrando.'); return }
+        await new Promise((r) => setTimeout(r, pollMs))
+        continue
+      }
+
+      log(`[Agente Local] Job assumido: ${job.id} (${job.action} · perfil=${job.profile})`)
+      const p = job.payload || {}
+      let profileArg = job.profile
+      if (p.profileConfig && typeof p.profileConfig === 'object') {
+        const profDir = join(DIR, 'profiles')
+        mkdirSync(profDir, { recursive: true })
+        const syncedPath = join(profDir, `${job.profile}.json`)
+        writeFileSync(syncedPath, JSON.stringify(p.profileConfig, null, 2), 'utf8')
+        profileArg = syncedPath
+      }
+      const childArgs = [process.argv[1], job.action, '--profile', profileArg]
+      if (job.action === 'run') {
+        if (p.dry !== false) childArgs.push('--dry')
+        if (p.url) childArgs.push('--url', String(p.url))
+        if (Array.isArray(p.networks) && p.networks.length) childArgs.push('--networks', p.networks.join(','))
+        if (p.stability !== undefined && p.stability !== null) childArgs.push('--stability', String(p.stability))
+      } else if (job.action === 'post') {
+        const filePath = p.filename && existsSync(p.filename) ? p.filename : join(DIR, 'out', basename(String(p.filename || '')))
+        childArgs.push('--file', filePath)
+        if (p.title) childArgs.push('--title', String(p.title))
+        if (p.caption) childArgs.push('--caption', String(p.caption))
+        if (p.liveId) childArgs.push('--live', String(p.liveId))
+        if (Array.isArray(p.hashtags) && p.hashtags.length) childArgs.push('--hashtags', p.hashtags.join(','))
+        if (Array.isArray(p.networks) && p.networks.length) childArgs.push('--networks', p.networks.join(','))
+      }
+
+      let outputFile = null
+      let postId = null
+      let scheduledYoutube = null
+      let lastStep = 0
+      const bufferedLogs = []
+      let lastFlush = Date.now()
+
+      const flushProgress = async (force = false) => {
+        if (!force && bufferedLogs.length < 4 && Date.now() - lastFlush < 4000) return
+        const batch = bufferedLogs.splice(0, bufferedLogs.length)
+        lastFlush = Date.now()
+        if (!batch.length && !force) return
+        await callWorkerApi({ action: 'progress', jobId: job.id, progressStep: lastStep, progressTotal: 5, logs: batch }).catch(() => {})
+      }
+
+      const exitCode = await new Promise((resolve) => {
+        const child = spawn(process.execPath, childArgs, { cwd: DIR, env: process.env, windowsHide: true })
+        const onData = (chunk) => {
+          const lines = chunk.toString('utf8').split(/\r?\n/).filter((l) => l.trim())
+          for (const line of lines) {
+            log(`  [${job.id}] ${line}`)
+            const pm = line.match(/@@progress\s+(\d+)\/(\d+)/)
+            if (pm) { lastStep = Number(pm[1]); flushProgress(true); continue }
+            const okm = line.match(/AUTO_OK.*?\s([^\s]+\.mp4)\s*$/)
+            if (okm) outputFile = okm[1]
+            const pidm = line.match(/postId=([A-Za-z0-9_-]+)/)
+            if (pidm) postId = pidm[1]
+            const schm = line.match(/agendamento YouTube definido para:\s*(.+)/)
+            if (schm) scheduledYoutube = schm[1].trim()
+            bufferedLogs.push(line.slice(0, 300))
+          }
+          flushProgress(false)
+        }
+        child.stdout.on('data', onData)
+        child.stderr.on('data', onData)
+        child.on('close', (code) => resolve(code ?? 1))
+        child.on('error', (err) => { bufferedLogs.push(`Erro spawn: ${err.message}`); resolve(1) })
+      })
+
+      await flushProgress(true)
+      let audit = null
+      if (outputFile) {
+        const auditPath = outputFile.replace(/\.mp4$/, '_auditoria.json')
+        if (existsSync(auditPath)) {
+          try { audit = JSON.parse(readFileSync(auditPath, 'utf8')) } catch {}
+        }
+      }
+
+      await callWorkerApi({
+        action: 'complete',
+        jobId: job.id,
+        status: exitCode === 0 ? 'done' : 'error',
+        result: exitCode === 0 ? {
+          outputFile: outputFile ? basename(outputFile) : null,
+          audit,
+          postId,
+          scheduledYoutube,
+        } : null,
+        error: exitCode === 0 ? null : `Processo terminou com código ${exitCode}`,
+        logs: bufferedLogs,
+      })
+      log(`[Agente Local] Job ${job.id} finalizado (${exitCode === 0 ? 'done' : 'error'}).`)
+      if (once) return
+    } catch (e) {
+      log(`[Agente Local] Aviso no polling: ${e.message}`)
+      if (once) process.exit(1)
+      await new Promise((r) => setTimeout(r, pollMs * 2))
+    }
+  }
+}
+
 if (cmd === 'accounts') {
   listAccounts().catch((e) => { console.error('AUTO_FAIL', e.message); process.exit(1) })
 } else if (cmd === 'run') {
   run().catch((e) => { console.error('AUTO_FAIL', e.message); process.exit(1) })
 } else if (cmd === 'post') {
   postExisting().catch((e) => { console.error('AUTO_FAIL', e.message); process.exit(1) })
+} else if (cmd === 'agent') {
+  runAgentLoop().catch((e) => { console.error('AUTO_FAIL', e.message); process.exit(1) })
 } else {
-  console.error('uso: node auto-cuts.mjs accounts | run --profile <slug|caminho.json> [--networks youtube,facebook,tiktok] [--url <live>] [--dry] [--min-views N] | post --profile <slug> --file <mp4> --title "..." --caption "..."')
+  console.error('uso: node auto-cuts.mjs accounts | run --profile <slug|caminho.json> [--networks youtube,facebook,tiktok] [--url <live>] [--dry] [--min-views N] | post --profile <slug> --file <mp4> --title "..." --caption "..." | agent [--base-url URL] [--token TOKEN] [--once]')
   process.exit(1)
 }

@@ -5,6 +5,7 @@ import path from 'path';
 import { spawn } from 'child_process';
 import { getCurrentUser } from '@/lib/auth-helpers';
 import { getUserApiKey } from '@/lib/database';
+import { enqueueClipperJob, listClipperJobs } from '@/lib/clipper-queue';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
@@ -185,13 +186,34 @@ export async function GET(req: NextRequest) {
       });
     }
 
+    const dbJobs = await listClipperJobs(String(user.id), 15).catch(() => []);
+    const mappedDbJobs = dbJobs.map((j) => ({
+      id: j.id,
+      action: j.action,
+      profile: j.profile,
+      dry: j.payload?.dry !== false,
+      status: j.status,
+      progressStep: j.progressStep,
+      progressTotal: j.progressTotal,
+      startedAt: j.startedAt || j.createdAt,
+      finishedAt: j.finishedAt || undefined,
+      outputFile: j.result?.outputFile || undefined,
+      postId: j.result?.postId || undefined,
+      workerId: j.workerId || undefined,
+      logs: j.logs,
+    }));
+    const mergedJobs = [...mappedDbJobs, ...JOBS]
+      .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
+      .slice(0, 15);
+
     return NextResponse.json({
       success: true,
       cutsDir: cutsDir(),
       workerAvailable: fs.existsSync(workerScript()),
+      queueMode: process.env.CLIPPER_QUEUE_MODE === 'true',
       profiles: listProfiles(),
       outputs: listOutputs(),
-      jobs: JOBS.slice(0, 12),
+      jobs: mergedJobs,
     });
   } catch (err: any) {
     return NextResponse.json(
@@ -262,6 +284,41 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: 'Selecione um perfil para executar.' }, { status: 400 });
       }
       const dry = body?.dry !== false;
+      const useQueue = body?.mode === 'queue' || process.env.CLIPPER_QUEUE_MODE === 'true';
+      if (useQueue) {
+        const queued = await enqueueClipperJob({
+          userId,
+          profile,
+          action: 'run',
+          payload: {
+            dry,
+            url: body?.url ? String(body.url).trim() : undefined,
+            networks: Array.isArray(body?.networks)
+              ? body.networks.map((n: any) => String(n).trim()).filter(Boolean)
+              : undefined,
+            stability:
+              body?.stability !== undefined && body?.stability !== null && body?.stability !== ''
+                ? Number(body.stability)
+                : 0.0,
+          },
+        });
+        return NextResponse.json({
+          success: true,
+          queued: true,
+          job: {
+            id: queued.id,
+            action: queued.action,
+            profile: queued.profile,
+            dry,
+            status: queued.status,
+            progressStep: queued.progressStep,
+            progressTotal: queued.progressTotal,
+            startedAt: queued.createdAt,
+            logs: queued.logs,
+          },
+        });
+      }
+
       const args = [workerScript(), 'run', '--profile', profile];
       if (dry) args.push('--dry');
       if (body?.url && String(body.url).trim()) args.push('--url', String(body.url).trim());
