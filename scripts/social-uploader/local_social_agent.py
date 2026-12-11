@@ -1909,6 +1909,137 @@ def download_job_video(
         return None, f"Falha ao baixar video do job: {dl_err}"
 
 
+def resolve_thumbnail(
+    video_path: Optional[Path],
+    thumbnail_path: Optional[str] = None,
+) -> Optional[Path]:
+    """Resolve thumbnail explicita, arquivo irmao (.jpg/.png) ou gera capa de frame nitido via FFmpeg (nunca frame preto)."""
+    if thumbnail_path:
+        tp = Path(str(thumbnail_path)).expanduser()
+        if tp.is_file() and tp.stat().st_size > 1000:
+            return tp.resolve()
+
+    if not video_path or not video_path.exists():
+        return None
+
+    for cand in [
+        video_path.with_suffix(".thumb.jpg"),
+        video_path.with_suffix(".jpg"),
+        video_path.with_suffix(".png"),
+        video_path.parent / "thumbnail.jpg",
+        video_path.parent / "thumbnail.png",
+        video_path.parent / "cover.jpg",
+        video_path.parent / "cover.png",
+        video_path.parent / "capa.jpg",
+        video_path.parent / "capa.png",
+    ]:
+        if cand.is_file() and cand.stat().st_size > 1000:
+            return cand.resolve()
+
+    TEMP_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    safe_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", video_path.stem)[:48] or "video"
+    auto_thumb = TEMP_MEDIA_DIR / f"{safe_stem}.auto_thumb.jpg"
+    try:
+        dur = 12.0
+        probe = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if probe.returncode == 0 and probe.stdout.strip():
+            dur = max(2.0, float(probe.stdout.strip()))
+        seek_sec = max(1.5, min(dur * 0.25, dur - 0.5))
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-ss",
+                f"{seek_sec:.2f}",
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                str(auto_thumb),
+            ],
+            capture_output=True,
+            timeout=25,
+        )
+        if auto_thumb.is_file() and auto_thumb.stat().st_size > 1000:
+            return auto_thumb
+    except Exception:
+        pass
+    return None
+
+
+def download_job_thumbnail(
+    payload: Dict[str, Any],
+    video_file: Optional[Path],
+    base_url: str,
+    token: str,
+    job_id: str,
+    dry_run: bool = True,
+) -> Optional[Path]:
+    """Baixa ou resolve a thumbnail/capa do job (Regra #12) com fallback automatico via resolve_thumbnail."""
+    extra = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
+    raw_candidates = [
+        payload.get("thumbnailPath"),
+        extra.get("thumbnailPath"),
+        payload.get("coverPath"),
+        extra.get("coverPath"),
+        payload.get("thumbnailUrl"),
+        extra.get("thumbnailUrl"),
+        payload.get("coverUrl"),
+        extra.get("coverUrl"),
+    ]
+    explicit_raw = next((str(c).strip() for c in raw_candidates if c and str(c).strip()), "")
+    if explicit_raw:
+        local_cand = Path(explicit_raw)
+        if local_cand.is_file() and local_cand.stat().st_size > 1000:
+            return local_cand.resolve()
+        if re.match(r"^https?://", explicit_raw, re.I) or explicit_raw.startswith("/"):
+            resolved_url = (
+                explicit_raw
+                if re.match(r"^https?://", explicit_raw, re.I)
+                else base_url.rstrip("/") + ("/" if not explicit_raw.startswith("/") else "") + explicit_raw
+            )
+            TEMP_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+            safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "", str(job_id or "job"))[:36] or "job"
+            ext = ".png" if ".png" in resolved_url.lower().split("?")[0] else ".jpg"
+            dest_file = TEMP_MEDIA_DIR / f"social_thumb_{safe_id}{ext}"
+            headers = {"User-Agent": f"DarkTube-LocalSocialAgent/{AGENT_VERSION}"}
+            try:
+                base_origin = urllib.parse.urlsplit(base_url)
+                target_origin = urllib.parse.urlsplit(resolved_url)
+                if token and (base_origin.scheme, base_origin.netloc) == (target_origin.scheme, target_origin.netloc):
+                    headers["Authorization"] = f"Bearer {token}"
+            except Exception:
+                pass
+            try:
+                req = urllib.request.Request(resolved_url, headers=headers, method="GET")
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    content = resp.read()
+                    if len(content) > 1000:
+                        dest_file.write_bytes(content)
+                        return dest_file
+            except Exception:
+                if dry_run:
+                    pass
+
+    return resolve_thumbnail(video_file, explicit_raw or None)
+
+
 def resolve_target_url_for_job(job: Dict[str, Any]) -> str:
     platform = str(job.get("platform") or "instagram").lower()
     action = str(job.get("action") or "publish").lower()
@@ -2054,12 +2185,355 @@ def _resolve_youtube_schedule_dt(payload: Dict[str, Any], job: Optional[Dict[str
         return None
 
 
+def _resolve_ai_label(payload: Dict[str, Any]) -> bool:
+    """Retorna True por padrao para conteudo gerado por IA, respeitando override explicito False."""
+    extra = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
+    for key in ("aiLabel", "ai_label", "aiGenerated", "ai_generated"):
+        for src in (payload, extra):
+            if key in src and src[key] is not None:
+                val = src[key]
+                if isinstance(val, bool):
+                    return val
+                s = str(val).strip().lower()
+                if s in ("false", "0", "no", "nao", "não"):
+                    return False
+                if s in ("true", "1", "yes", "sim"):
+                    return True
+    return True
+
+
+def _enable_ai_switch_by_label(scope: Any, label_regex: str) -> str:
+    """Localiza um rotulo correspondente e ativa o switch/checkbox associado no DOM."""
+    try:
+        res = scope.evaluate(
+            """(pattern) => {
+                const re = new RegExp(pattern, 'i');
+                const els = Array.from(document.querySelectorAll('span, div, label, p, section')).filter(el => {
+                    const t = (el.innerText || '').trim();
+                    return t.length > 0 && t.length < 180 && re.test(t);
+                });
+                for (const el of els) {
+                    let cur = el;
+                    for (let d = 0; d < 5 && cur; d++) {
+                        const sw = cur.querySelector('[role="switch"], input[type="checkbox"], [class*="switch" i]');
+                        if (sw) {
+                            const checked = sw.checked === true || sw.getAttribute('aria-checked') === 'true' || /checked|active|on/i.test(sw.className || '');
+                            if (!checked) {
+                                sw.scrollIntoView({block: 'center'});
+                                sw.click();
+                                return 'enabled';
+                            }
+                            return 'already_on';
+                        }
+                        cur = cur.parentElement;
+                    }
+                }
+                return 'not_found';
+            }""",
+            label_regex,
+        )
+        return str(res or "not_found")
+    except Exception:
+        return "error"
+
+
+def _apply_tiktok_ai_label(page: Any, steps: List[str]) -> bool:
+    """Ativa 'Conteudo gerado por IA' no TikTok Studio quando o seletor estiver disponivel."""
+    try:
+        more_btn = page.locator(
+            'button:has-text("Mostrar mais"), div[role="button"]:has-text("Mostrar mais"), '
+            'span:has-text("Mostrar mais"), button:has-text("Show more"), div[role="button"]:has-text("Show more")'
+        ).first
+        if more_btn.count() > 0 and more_btn.is_visible():
+            more_btn.scroll_into_view_if_needed()
+            more_btn.click(timeout=4000)
+            page.wait_for_timeout(1000)
+
+        status = _enable_ai_switch_by_label(page, r"conte[uú]do gerado por ia|ai-generated content|rotular.*ia")
+        if status in ("enabled", "already_on"):
+            if status == "enabled":
+                page.wait_for_timeout(1200)
+                confirm_ai = page.locator(
+                    '[role="dialog"] button:has-text("Ativar"), [role="dialog"] button:has-text("Turn on"), '
+                    '[role="dialog"] button:has-text("Confirmar"), [role="dialog"] button:has-text("Confirm")'
+                ).first
+                if confirm_ai.count() > 0 and confirm_ai.is_visible():
+                    confirm_ai.click(timeout=4000)
+                    page.wait_for_timeout(800)
+            steps.append(f"rotulo de IA ativo no TikTok Studio ({status})")
+            return True
+    except Exception as ai_err:
+        steps.append(f"aviso ao ativar rotulo de IA no TikTok Studio: {type(ai_err).__name__}")
+    return False
+
+
+def _apply_instagram_ai_label(page: Any, steps: List[str]) -> bool:
+    """Ativa 'Adicionar rotulo de IA' no fluxo de publicacao do Instagram Web."""
+    try:
+        status = _enable_ai_switch_by_label(page, r"adicionar r[oó]tulo de ia|add ai label|r[oó]tulo de ia|ai label")
+        if status == "not_found":
+            adv_btn = page.locator(
+                'button:has-text("Configurações avançadas"), div[role="button"]:has-text("Configurações avançadas"), '
+                'button:has-text("Advanced settings"), div[role="button"]:has-text("Advanced settings"), '
+                'button:has-text("Mais opções"), div[role="button"]:has-text("Mais opções")'
+            ).first
+            if adv_btn.count() > 0 and adv_btn.is_visible():
+                adv_btn.scroll_into_view_if_needed()
+                adv_btn.click(timeout=4000)
+                page.wait_for_timeout(1000)
+                status = _enable_ai_switch_by_label(page, r"adicionar r[oó]tulo de ia|add ai label|r[oó]tulo de ia|ai label")
+        if status in ("enabled", "already_on"):
+            page.wait_for_timeout(800)
+            steps.append(f"rotulo de IA ativo no Instagram Web ({status})")
+            return True
+    except Exception as ai_err:
+        steps.append(f"aviso ao ativar rotulo de IA no Instagram Web: {type(ai_err).__name__}")
+    return False
+
+
+def _apply_facebook_ai_label(page: Any, steps: List[str]) -> bool:
+    """Ativa rotulo de IA no Facebook Reels Composer quando o seletor estiver exposto."""
+    try:
+        status = _enable_ai_switch_by_label(
+            page,
+            r"adicionar r[oó]tulo de ia|add ai label|etiqueta de ia|r[oó]tulo de ia|conte[uú]do gerado por ia",
+        )
+        if status in ("enabled", "already_on"):
+            page.wait_for_timeout(800)
+            steps.append(f"rotulo de IA ativo no Facebook Reels ({status})")
+            return True
+    except Exception as ai_err:
+        steps.append(f"aviso ao ativar rotulo de IA no Facebook Reels: {type(ai_err).__name__}")
+    return False
+
+
+def _apply_youtube_ai_label(scope: Any, page: Any, steps: List[str]) -> bool:
+    """Marca 'Conteudo alterado -> Sim' no YouTube Studio quando a secao estiver disponivel."""
+    try:
+        altered_yes = scope.locator(
+            'tp-yt-paper-radio-button[name="VIDEO_HAS_ALTERED_CONTENT_YES"], '
+            'tp-yt-paper-radio-button[name*="ALTERED_CONTENT"][name*="YES"]'
+        ).first
+        if altered_yes.count() == 0 or not altered_yes.is_visible():
+            toggle_btn = scope.locator('#toggle-button, button:has-text("Mostrar mais"), button:has-text("Show more")').first
+            if toggle_btn.count() > 0 and toggle_btn.is_visible():
+                toggle_btn.scroll_into_view_if_needed()
+                toggle_btn.click(timeout=5000)
+                page.wait_for_timeout(900)
+                altered_yes = scope.locator(
+                    'tp-yt-paper-radio-button[name="VIDEO_HAS_ALTERED_CONTENT_YES"], '
+                    'tp-yt-paper-radio-button[name*="ALTERED_CONTENT"][name*="YES"]'
+                ).first
+        if altered_yes.count() > 0 and altered_yes.is_visible():
+            altered_yes.scroll_into_view_if_needed()
+            if altered_yes.get_attribute("aria-checked") != "true":
+                try:
+                    altered_yes.click(timeout=4000, force=True)
+                except Exception:
+                    altered_yes.evaluate("el => { const t = el.querySelector('#radioContainer') || el; t.click(); }")
+                page.wait_for_timeout(500)
+            steps.append("marcou Conteudo alterado (IA) = Sim no YouTube Studio")
+            return True
+    except Exception as ai_err:
+        steps.append(f"aviso ao marcar Conteudo alterado no YouTube Studio: {type(ai_err).__name__}")
+    return False
+
+
+def _apply_youtube_thumbnail(scope: Any, thumb_file: Optional[Path], steps: List[str]) -> bool:
+    """Envia thumbnail customizada no YouTube Studio quando o seletor estiver disponivel e habilitado."""
+    if not thumb_file or not thumb_file.exists():
+        return False
+    try:
+        picker = scope.locator("#still-picker, ytcp-thumbnail-uploader").first
+        if picker.count() > 0:
+            try:
+                picker.scroll_into_view_if_needed()
+            except Exception:
+                pass
+        thumb_input = scope.locator(
+            '#still-picker input[type="file"], ytcp-thumbnail-uploader input[type="file"], '
+            '#file-loader, input[type="file"][accept*="image"]'
+        ).first
+        if thumb_input.count() == 0:
+            steps.append("YouTube Studio nao expos upload de miniatura customizada (ex: Shorts); mantendo frame automatico")
+            return False
+        if thumb_input.is_disabled():
+            steps.append("YouTube Studio manteve miniatura customizada desabilitada (ex: Shorts); mantendo frame automatico")
+            return False
+        thumb_input.set_input_files(str(thumb_file))
+        steps.append(f"miniatura enviada no YouTube Studio ({thumb_file.name})")
+        return True
+    except Exception as thumb_err:
+        steps.append(f"aviso ao enviar miniatura no YouTube Studio ({type(thumb_err).__name__}); mantendo fallback")
+        return False
+
+
+def _apply_tiktok_cover(page: Any, thumb_file: Optional[Path], steps: List[str]) -> bool:
+    """Aplica capa customizada no TikTok Studio ('Editar capa -> Carregar capa') com fallback de frame claro."""
+    try:
+        edit_cover_btn = page.locator(
+            'button:has-text("Editar capa"), button:has-text("Edit cover"), '
+            'div[role="button"]:has-text("Editar capa"), div[role="button"]:has-text("Edit cover"), '
+            '[data-e2e*="cover"]'
+        ).first
+        if edit_cover_btn.count() == 0 or not edit_cover_btn.is_visible():
+            steps.append("TikTok Studio nao exibiu 'Editar capa'; mantendo frame padrao")
+            return False
+
+        edit_cover_btn.scroll_into_view_if_needed()
+        edit_cover_btn.click(timeout=8000)
+        page.wait_for_timeout(1800)
+
+        applied = False
+        if thumb_file and thumb_file.exists():
+            upload_tab = page.locator(
+                'button:has-text("Carregar capa"), button:has-text("Upload cover"), '
+                '[role="tab"]:has-text("Carregar capa"), [role="tab"]:has-text("Upload cover"), '
+                'span:has-text("Carregar capa"), span:has-text("Upload cover")'
+            ).first
+            if upload_tab.count() > 0 and upload_tab.is_visible():
+                upload_tab.click(timeout=5000)
+                page.wait_for_timeout(1200)
+
+            img_input = page.locator('input[type="file"][accept*="image"]').last
+            if img_input.count() == 0:
+                for frame in page.frames:
+                    cand = frame.locator('input[type="file"][accept*="image"]')
+                    if cand.count() > 0:
+                        img_input = cand.last
+                        break
+            if img_input.count() > 0:
+                img_input.set_input_files(str(thumb_file))
+                page.wait_for_timeout(2200)
+                steps.append(f"capa customizada enviada no TikTok Studio ({thumb_file.name})")
+                applied = True
+
+        if not applied:
+            slider = page.locator('[role="dialog"] [role="slider"], [role="dialog"] input[type="range"]').first
+            if slider.count() > 0 and slider.is_visible():
+                box = slider.bounding_box()
+                if box and box["width"] > 20:
+                    page.mouse.click(box["x"] + box["width"] * 0.30, box["y"] + box["height"] / 2)
+                    page.wait_for_timeout(1000)
+                    steps.append("capa do TikTok ajustada para frame claro (~30%) via fallback")
+                    applied = True
+
+        confirm_btn = page.locator(
+            '[role="dialog"] button:has-text("Confirmar"), [role="dialog"] button:has-text("Confirm"), '
+            '[role="dialog"] button:has-text("Salvar"), [role="dialog"] button:has-text("Save"), '
+            'button:has-text("Confirmar"), button:has-text("Confirm")'
+        ).last
+        if confirm_btn.count() > 0 and confirm_btn.is_visible():
+            confirm_btn.click(timeout=8000)
+            page.wait_for_timeout(1500)
+        return applied
+    except Exception as cover_err:
+        steps.append(f"aviso ao aplicar capa no TikTok Studio: {type(cover_err).__name__}")
+        return False
+
+
+def _apply_instagram_cover(page: Any, thumb_file: Optional[Path], steps: List[str]) -> bool:
+    """Aplica capa customizada no Instagram Web ('Foto da capa -> Selecionar do computador')."""
+    if not thumb_file or not thumb_file.exists():
+        return False
+    try:
+        dlg = page.locator('div[role="dialog"]').first
+        scope = dlg if dlg.count() > 0 else page
+
+        cover_trigger = scope.locator(
+            'button:has-text("Foto da capa"), div[role="button"]:has-text("Foto da capa"), '
+            'button:has-text("Cover photo"), div[role="button"]:has-text("Cover photo"), '
+            'button:has-text("Editar capa"), div[role="button"]:has-text("Editar capa"), '
+            'button:has-text("Edit cover"), div[role="button"]:has-text("Edit cover")'
+        ).first
+        select_btn = scope.locator(
+            'button:has-text("Selecionar do computador"), div[role="button"]:has-text("Selecionar do computador"), '
+            'button:has-text("Select from computer"), div[role="button"]:has-text("Select from computer"), '
+            'button:has-text("Carregar capa"), button:has-text("Upload cover")'
+        ).first
+
+        if (select_btn.count() == 0 or not select_btn.is_visible()) and cover_trigger.count() > 0 and cover_trigger.is_visible():
+            cover_trigger.click(timeout=5000)
+            page.wait_for_timeout(1200)
+            select_btn = scope.locator(
+                'button:has-text("Selecionar do computador"), div[role="button"]:has-text("Selecionar do computador"), '
+                'button:has-text("Select from computer"), div[role="button"]:has-text("Select from computer"), '
+                'button:has-text("Carregar capa"), button:has-text("Upload cover")'
+            ).first
+
+        if select_btn.count() > 0 and select_btn.is_visible():
+            try:
+                with page.expect_file_chooser(timeout=8000) as fc_info:
+                    select_btn.click(timeout=5000)
+                fc_info.value.set_files(str(thumb_file))
+                page.wait_for_timeout(2000)
+                steps.append(f"capa enviada no Instagram Web ({thumb_file.name})")
+                return True
+            except Exception:
+                pass
+
+        img_input = scope.locator('input[type="file"][accept*="image"]').last
+        if img_input.count() > 0:
+            img_input.set_input_files(str(thumb_file))
+            page.wait_for_timeout(2000)
+            steps.append(f"capa injetada via input no Instagram Web ({thumb_file.name})")
+            return True
+    except Exception as ig_err:
+        steps.append(f"aviso ao aplicar capa no Instagram Web: {type(ig_err).__name__}")
+    return False
+
+
+def _apply_facebook_thumbnail(page: Any, thumb_file: Optional[Path], steps: List[str]) -> bool:
+    """Envia miniatura customizada no Facebook Reels Composer quando o seletor estiver exposto."""
+    if not thumb_file or not thumb_file.exists():
+        return False
+    try:
+        img_input = page.locator('input[type="file"][accept*="image"]').first
+        if img_input.count() > 0:
+            img_input.set_input_files(str(thumb_file))
+            page.wait_for_timeout(2000)
+            steps.append(f"miniatura enviada no Facebook Reels ({thumb_file.name})")
+            return True
+
+        thumb_btn = page.locator(
+            'button:has-text("Carregar imagem"), div[role="button"]:has-text("Carregar imagem"), '
+            'button:has-text("Upload image"), div[role="button"]:has-text("Upload image"), '
+            'button:has-text("Miniatura personalizada"), div[role="button"]:has-text("Miniatura personalizada"), '
+            'button:has-text("Alterar miniatura"), div[role="button"]:has-text("Alterar miniatura"), '
+            'button:has-text("Carregar capa"), div[role="button"]:has-text("Carregar capa")'
+        ).first
+        if thumb_btn.count() > 0 and thumb_btn.is_visible():
+            try:
+                with page.expect_file_chooser(timeout=8000) as fc_info:
+                    thumb_btn.click(timeout=5000)
+                fc_info.value.set_files(str(thumb_file))
+                page.wait_for_timeout(2000)
+                steps.append(f"miniatura enviada via seletor no Facebook Reels ({thumb_file.name})")
+                return True
+            except Exception:
+                page.wait_for_timeout(1200)
+                img_input2 = page.locator('input[type="file"][accept*="image"]').last
+                if img_input2.count() > 0:
+                    img_input2.set_input_files(str(thumb_file))
+                    page.wait_for_timeout(2000)
+                    save_btn = page.locator('[role="dialog"] button:has-text("Salvar"), [role="dialog"] button:has-text("Save")').last
+                    if save_btn.count() > 0 and save_btn.is_visible():
+                        save_btn.click(timeout=5000)
+                        page.wait_for_timeout(1000)
+                    steps.append(f"miniatura aplicada no modal do Facebook Reels ({thumb_file.name})")
+                    return True
+    except Exception as fb_err:
+        steps.append(f"aviso ao aplicar miniatura no Facebook Reels: {type(fb_err).__name__}")
+    return False
+
+
 def _complete_youtube_studio_wizard(
     page: Any,
     payload: Dict[str, Any],
     dry_run: bool,
     steps: List[str],
     job: Optional[Dict[str, Any]] = None,
+    thumb_file: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     Preenche Titulo, Descricao, 'Nao e conteudo para criancas', avanca ate Visibilidade,
@@ -2126,6 +2600,11 @@ def _complete_youtube_studio_wizard(
             page.wait_for_timeout(400)
             steps.append("descricao preenchida no YouTube Studio")
 
+    # 2b. Miniatura / Thumbnail (Regra #12)
+    if thumb_file and thumb_file.exists():
+        _apply_youtube_thumbnail(scope, thumb_file, steps)
+        page.wait_for_timeout(800)
+
     # 3. Audiencia: Nao e conteudo para criancas
     not_kids = scope.locator('tp-yt-paper-radio-button[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]').first
     if not_kids.count() > 0:
@@ -2147,6 +2626,10 @@ def _complete_youtube_studio_wizard(
             not_kids.evaluate("el => { const t = el.querySelector('#radioContainer') || el; t.click(); }")
             page.wait_for_timeout(400)
         steps.append("marcou VIDEO_MADE_FOR_KIDS_NOT_MFK")
+
+    # 3b. Rotulo de IA / Conteudo alterado (padrao ativo para videos IA do DarkTube)
+    if _resolve_ai_label(payload):
+        _apply_youtube_ai_label(scope, page, steps)
 
     # Captura link do Short no card lateral se ja disponivel
     short_url = ""
@@ -2435,10 +2918,14 @@ def _interact_browser_flow(
     dry_run: bool,
     steps: List[str],
     job: Optional[Dict[str, Any]] = None,
+    thumb_file: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Executa os passos de DOM no perfil persistente e respeita a trava de ensaio (dry_run)."""
     caption = str(payload.get("caption") or payload.get("description") or payload.get("title") or "").strip()
     title = str(payload.get("title") or caption[:90] or "Dark Clip").strip()
+    use_ai_label = _resolve_ai_label(payload)
+    if thumb_file is None and video_file is not None:
+        thumb_file = resolve_thumbnail(video_file, payload.get("thumbnailPath") or payload.get("coverPath"))
 
     if platform == "tiktok" and action == "publish":
         dismiss_platform_overlays(page, "tiktok", steps)
@@ -2485,6 +2972,10 @@ def _interact_browser_flow(
                 steps.append("legenda preenchida no TikTok Studio")
 
         dismiss_platform_overlays(page, "tiktok", steps)
+        _apply_tiktok_cover(page, thumb_file, steps)
+        if use_ai_label:
+            _apply_tiktok_ai_label(page, steps)
+        dismiss_platform_overlays(page, "tiktok", steps)
         pub_btn = page.locator('button:has-text("Publicar"), button:has-text("Post")').first
         if dry_run:
             steps.append("TRAVA DE ENSAIO ATIVA: botao final 'Publicar' nao foi clicado")
@@ -2530,11 +3021,16 @@ def _interact_browser_flow(
             page.wait_for_timeout(3000)
 
             for idx in range(2):
+                if idx == 1 and thumb_file and thumb_file.exists():
+                    _apply_instagram_cover(page, thumb_file, steps)
                 next_btn = page.locator('button:has-text("Avançar"), div[role="button"]:has-text("Avançar"), button:has-text("Next"), div[role="button"]:has-text("Next")').first
                 if next_btn.count() > 0:
                     next_btn.click()
                     steps.append(f"clicou em Avancar ({idx + 1}/2)")
                     page.wait_for_timeout(1500)
+
+            if thumb_file and thumb_file.exists():
+                _apply_instagram_cover(page, thumb_file, steps)
 
             if caption:
                 cap_box = page.locator('div[aria-label*="legenda" i][contenteditable="true"], div[aria-label*="caption" i][contenteditable="true"]').first
@@ -2542,6 +3038,9 @@ def _interact_browser_flow(
                     cap_box.click()
                     page.keyboard.type(caption, delay=15)
                     steps.append("legenda preenchida no Instagram Web")
+
+            if use_ai_label:
+                _apply_instagram_ai_label(page, steps)
 
         share_btn = page.locator('button:has-text("Compartilhar"), div[role="button"]:has-text("Compartilhar"), button:has-text("Share"), div[role="button"]:has-text("Share")').first
         if dry_run:
@@ -2635,12 +3134,21 @@ def _interact_browser_flow(
                 raise RuntimeError(f"botao do Facebook continuou desativado apos {waited // 1000}s; print em {shot}")
 
         for idx in range(2):
+            if idx == 1 and thumb_file and thumb_file.exists():
+                _apply_facebook_thumbnail(page, thumb_file, steps)
+            if idx == 1 and use_ai_label:
+                _apply_facebook_ai_label(page, steps)
             next_btn = page.locator('button:has-text("Avançar"), div[role="button"]:has-text("Avançar")').last
             if next_btn.count() > 0 and next_btn.is_visible():
                 wait_enabled(next_btn)
                 next_btn.click()
                 steps.append(f"clicou em Avancar ({idx + 1}/2)")
                 page.wait_for_timeout(3000)
+
+        if thumb_file and thumb_file.exists():
+            _apply_facebook_thumbnail(page, thumb_file, steps)
+        if use_ai_label:
+            _apply_facebook_ai_label(page, steps)
 
         share_btn = page.locator('div[role="button"]:has-text("Compartilhar"), button:has-text("Compartilhar"), button:has-text("Publicar")').last
         if share_btn.count() == 0:
@@ -2682,7 +3190,7 @@ def _interact_browser_flow(
             steps.append("TRAVA DE ENSAIO ATIVA: tela do YouTube Studio validada sem arquivo local")
             return {"ok": True, "dryRun": True, "ready": file_input.count() > 0 or create_btn.count() > 0}
 
-        return _complete_youtube_studio_wizard(page=page, payload=payload, dry_run=dry_run, steps=steps, job=job)
+        return _complete_youtube_studio_wizard(page=page, payload=payload, dry_run=dry_run, steps=steps, job=job, thumb_file=thumb_file)
 
     # Acoes de archive / set_privacy no navegador (TikTok, Facebook, YouTube)
     if action in ("archive", "set_privacy"):
@@ -2882,6 +3390,7 @@ def execute_browser_job(
     ]
 
     video_file: Optional[Path] = None
+    thumb_file: Optional[Path] = None
     if action == "publish":
         video_file, dl_err = download_job_video(
             str(payload.get("videoUrl") or ""),
@@ -2896,6 +3405,16 @@ def execute_browser_job(
             steps.append(f"midia local pronta: {video_file.name} ({video_file.stat().st_size} bytes)")
         else:
             steps.append("ensaio: midia validada via payload (sem download obrigatorio no ensaio)")
+        thumb_file = download_job_thumbnail(
+            payload=payload,
+            video_file=video_file,
+            base_url=base_url,
+            token=token,
+            job_id=str(job.get("id") or account_id),
+            dry_run=dry_run,
+        )
+        if thumb_file:
+            steps.append(f"capa/thumbnail pronta: {thumb_file.name}")
 
     if dry_run and not open_browser_in_dry_run:
         fast_logged_in = check_profile_logged_in_fast(profile, platform)
@@ -3119,6 +3638,7 @@ def execute_browser_job(
                 dry_run=dry_run,
                 steps=steps,
                 job=job,
+                thumb_file=thumb_file,
             )
             context.close()
 
@@ -3164,6 +3684,11 @@ def execute_browser_job(
         if video_file and video_file.parent == TEMP_MEDIA_DIR and video_file.exists():
             try:
                 video_file.unlink()
+            except Exception:
+                pass
+        if thumb_file and thumb_file.parent == TEMP_MEDIA_DIR and thumb_file.exists():
+            try:
+                thumb_file.unlink()
             except Exception:
                 pass
 

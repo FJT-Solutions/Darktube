@@ -42,6 +42,7 @@ class FacebookUploader(BaseUploader):
         **kwargs
     ) -> Dict[str, Any]:
         path = self.validate_file(video_path)
+        thumb = self.resolve_thumbnail(path, kwargs.get("thumbnail_path"))
         
         if not self.cookie_file.exists() and not self.profile_dir.exists():
             return {
@@ -224,12 +225,18 @@ class FacebookUploader(BaseUploader):
                     print(f"[{self.name.upper()}] Avançando para etapa 2 (Editar)...")
                     page.wait_for_timeout(3500)
 
+                thumb_applied = self._apply_thumbnail_if_exposed(page, thumb)
+                ai_label_applied = self._apply_ai_label_if_exposed(page) if kwargs.get("ai_label", True) else False
+
                 # 6. Avança da Etapa 2 (Editar) para Etapa 3 (Compartilhar)
                 next_btn_2 = page.locator('button:has-text("Avançar"), div[role="button"]:has-text("Avançar")').last
                 if next_btn_2.count() > 0 and next_btn_2.is_visible():
                     next_btn_2.click()
                     print(f"[{self.name.upper()}] Avançando para etapa 3 (Compartilhar)...")
                     page.wait_for_timeout(4000)
+
+                if not ai_label_applied and kwargs.get("ai_label", True):
+                    ai_label_applied = self._apply_ai_label_if_exposed(page)
 
                 # 7. Localiza o botão real azul de Compartilhar no rodapé (ignora abas/breadcrumbs do topo)
                 share_buttons = page.locator('div[role="button"]:has-text("Compartilhar"), button:has-text("Compartilhar")').all()
@@ -298,6 +305,9 @@ class FacebookUploader(BaseUploader):
                     "success": True,
                     "platform": self.name,
                     "page": target_page_name or facebook_page_id or "Facebook Principal",
+                    "thumbnail": str(thumb) if thumb else None,
+                    "thumbnail_applied": thumb_applied,
+                    "ai_label_applied": ai_label_applied,
                     "error": None
                 }
 
@@ -307,3 +317,79 @@ class FacebookUploader(BaseUploader):
                 "platform": self.name,
                 "error": f"Erro inesperado no upload do Facebook: {str(e)}"
             }
+
+    def _apply_thumbnail_if_exposed(self, page, thumb: Optional[Path]) -> bool:
+        """Aplica miniatura customizada no Meta Business Suite quando o seletor estiver exposto."""
+        if not thumb or not thumb.exists():
+            return False
+        try:
+            img_input = page.locator('input[type="file"][accept*="image"]').first
+            if img_input.count() > 0:
+                img_input.set_input_files(str(thumb))
+                page.wait_for_timeout(2000)
+                print(f"[{self.name.upper()}] 🖼️ Miniatura enviada no Facebook Reels: {thumb.name}")
+                return True
+
+            thumb_btn = page.locator(
+                'button:has-text("Carregar imagem"), div[role="button"]:has-text("Carregar imagem"), '
+                'button:has-text("Upload image"), div[role="button"]:has-text("Upload image"), '
+                'button:has-text("Miniatura personalizada"), div[role="button"]:has-text("Miniatura personalizada"), '
+                'button:has-text("Alterar miniatura"), div[role="button"]:has-text("Alterar miniatura"), '
+                'button:has-text("Carregar capa"), div[role="button"]:has-text("Carregar capa")'
+            ).first
+            if thumb_btn.count() > 0 and thumb_btn.is_visible():
+                try:
+                    with page.expect_file_chooser(timeout=8000) as fc_info:
+                        thumb_btn.click(timeout=5000)
+                    fc_info.value.set_files(str(thumb))
+                    page.wait_for_timeout(2000)
+                    print(f"[{self.name.upper()}] 🖼️ Miniatura enviada via seletor no Facebook Reels: {thumb.name}")
+                    return True
+                except Exception:
+                    page.wait_for_timeout(1200)
+                    img_input2 = page.locator('input[type="file"][accept*="image"]').last
+                    if img_input2.count() > 0:
+                        img_input2.set_input_files(str(thumb))
+                        page.wait_for_timeout(2000)
+                        save_btn = page.locator('[role="dialog"] button:has-text("Salvar"), [role="dialog"] button:has-text("Save")').last
+                        if save_btn.count() > 0 and save_btn.is_visible():
+                            save_btn.click(timeout=5000)
+                            page.wait_for_timeout(1000)
+                        print(f"[{self.name.upper()}] 🖼️ Miniatura aplicada no modal do Facebook Reels: {thumb.name}")
+                        return True
+        except Exception as thumb_err:
+            print(f"[{self.name.upper()}] ⚠️ Aviso ao tentar aplicar miniatura no Facebook Reels: {thumb_err}")
+        return False
+
+    def _apply_ai_label_if_exposed(self, page) -> bool:
+        """Ativa o rótulo de IA no Meta Business Suite quando o seletor estiver exposto."""
+        try:
+            res = page.evaluate("""() => {
+                const els = Array.from(document.querySelectorAll('span, div, label')).filter(el => {
+                    const t = (el.innerText || '').trim();
+                    return t.length > 0 && t.length < 180 && /adicionar r[oó]tulo de ia|add ai label|etiqueta de ia|r[oó]tulo de ia|conte[uú]do gerado por ia/i.test(t);
+                });
+                for (const el of els) {
+                    let cur = el;
+                    for (let d = 0; d < 5 && cur; d++) {
+                        const sw = cur.querySelector('[role="switch"], input[type="checkbox"]');
+                        if (sw) {
+                            const checked = sw.checked === true || sw.getAttribute('aria-checked') === 'true';
+                            if (!checked) {
+                                sw.scrollIntoView({block: 'center'});
+                                sw.click();
+                            }
+                            return true;
+                        }
+                        cur = cur.parentElement;
+                    }
+                }
+                return false;
+            }""")
+            if res:
+                page.wait_for_timeout(1000)
+                print(f"[{self.name.upper()}] 🤖 Rótulo de IA ativado no Facebook Reels.")
+            return bool(res)
+        except Exception as ai_err:
+            print(f"[{self.name.upper()}] ⚠️ Aviso ao tentar aplicar rótulo de IA no Facebook Reels: {ai_err}")
+            return False

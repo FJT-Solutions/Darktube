@@ -80,15 +80,22 @@ class InstagramFacebookUploader(BaseUploader):
                 "error": "Sessão do Instagram não configurada. Execute: python auth_manager.py --network instagram"
             }
 
+        thumb = self.resolve_thumbnail(path, kwargs.get("thumbnail_path"))
+        ai_label = bool(kwargs.get("ai_label", True))
         print(f"[INSTAGRAM/FB] Iniciando upload de Reel: {path.name}...")
-        print(f"[INSTAGRAM/FB] Cross-posting no Facebook Reels ativado: {share_to_facebook}")
+        if thumb:
+            print(f"[INSTAGRAM/FB] 🖼️ Capa/Thumbnail selecionada: {thumb.name}")
+        print(f"[INSTAGRAM/FB] Rótulo de IA solicitado: {ai_label} | Cross-posting FB: {share_to_facebook}")
 
         try:
-            media = cl.clip_upload(
-                path=path,
-                caption=caption,
-                share_to_fb=share_to_facebook
-            )
+            upload_kwargs = {
+                "path": path,
+                "caption": caption,
+                "share_to_fb": share_to_facebook,
+            }
+            if thumb:
+                upload_kwargs["thumbnail"] = thumb
+            media = cl.clip_upload(**upload_kwargs)
             media_id = getattr(media, "id", None)
             media_code = getattr(media, "code", None)
             post_url = f"https://www.instagram.com/reel/{media_code}/" if media_code else None
@@ -103,6 +110,7 @@ class InstagramFacebookUploader(BaseUploader):
                 "post_url": post_url,
                 "media_id": media_id,
                 "shared_to_facebook": share_to_facebook,
+                "ai_label_requested": ai_label,
                 "error": None
             }
 

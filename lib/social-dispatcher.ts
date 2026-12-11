@@ -51,6 +51,9 @@ export interface DispatchOptions {
     status?: string;
   };
   videoUrl?: string;
+  thumbnailPath?: string;
+  thumbnailUrl?: string;
+  aiLabel?: boolean;
   targetAccounts?: string[];
   facebookPageId?: string;
   accountMap?: Record<string, any>;
@@ -181,6 +184,25 @@ export async function triggerSocialDispatcher(options: DispatchOptions): Promise
   }
 
   const facebookPageId = options.facebookPageId || remodelData?.facebook_page_id || remodelData?.facebookPageId;
+  const thumbnailPath =
+    options.thumbnailPath ||
+    remodelData?.thumbnail_path ||
+    remodelData?.thumbnailPath ||
+    remodelData?.cover_path ||
+    undefined;
+  const thumbnailUrl =
+    options.thumbnailUrl ||
+    remodelData?.thumbnail_url ||
+    remodelData?.thumbnailUrl ||
+    remodelData?.cover_url ||
+    undefined;
+  const explicitAiLabel =
+    options.aiLabel ??
+    remodelData?.ai_label ??
+    remodelData?.aiLabel ??
+    remodelData?.ai_generated ??
+    remodelData?.aiGenerated;
+  const aiLabel = explicitAiLabel === undefined ? true : Boolean(explicitAiLabel);
   const rawAccountMap =
     options.accountMap ||
     remodelData?.selected_accounts_by_platform ||
@@ -258,6 +280,9 @@ export async function triggerSocialDispatcher(options: DispatchOptions): Promise
           accountLabel: accLabel,
           postId: post.id,
           videoUrl,
+          ...(thumbnailPath ? { thumbnailPath: String(thumbnailPath) } : {}),
+          ...(thumbnailUrl ? { thumbnailUrl: String(thumbnailUrl) } : {}),
+          aiLabel,
           caption: fullCaption,
           title: post.title || options.title || 'Dark Clip',
           description: fullCaption,
@@ -420,6 +445,11 @@ export async function triggerSocialDispatcher(options: DispatchOptions): Promise
     if (facebookPageId) {
       spawnArgs.push('--facebook-page-id', facebookPageId);
     }
+    const effectiveThumbArg = thumbnailPath || thumbnailUrl;
+    if (effectiveThumbArg && typeof effectiveThumbArg === 'string') {
+      spawnArgs.push('--thumbnail', effectiveThumbArg);
+    }
+    spawnArgs.push(aiLabel ? '--ai-label' : '--no-ai-label');
     if (accountMap && Object.keys(accountMap).length > 0) {
       spawnArgs.push('--account-map', JSON.stringify(accountMap));
     }

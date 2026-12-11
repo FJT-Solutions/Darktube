@@ -63,7 +63,9 @@ def dispatch_uploads(
     delay_seconds: int = DEFAULT_STAGGER_DELAY_SECONDS,
     facebook_page_id: str = None,
     account_map: Dict[str, Any] = None,
-    dry_run: bool = False
+    dry_run: bool = False,
+    thumbnail_path: str = None,
+    ai_label: bool = True
 ) -> Dict[str, Any]:
     # Se video_path for um arquivo local existente no disco, usa diretamente
     if Path(video_path).is_file():
@@ -156,8 +158,21 @@ def dispatch_uploads(
                         "account_id": acc_id,
                         "cookie_file": str(custom_cookie_file.name) if custom_cookie_file else f"{plat}_cookies.json",
                         "video": video_file.name,
+                        "thumbnail": thumbnail_path,
+                        "ai_label": ai_label,
                         "error": None,
                     }
+                elif plat == "tiktok":
+                    uploader = TikTokUploader(cookie_file=custom_cookie_file) if custom_cookie_file else TikTokUploader()
+                    res = uploader.upload(
+                        video_path=str(video_file),
+                        caption=caption,
+                        title=title,
+                        link=link,
+                        video_url=video_url,
+                        thumbnail_path=thumbnail_path,
+                        ai_label=ai_label
+                    )
                 elif plat == "facebook":
                     uploader = FacebookUploader(cookie_file=custom_cookie_file, account_id=acc_id)
                     res = uploader.upload(
@@ -165,7 +180,9 @@ def dispatch_uploads(
                         caption=caption,
                         title=title,
                         link=link,
-                        facebook_page_id=facebook_page_id
+                        facebook_page_id=facebook_page_id,
+                        thumbnail_path=thumbnail_path,
+                        ai_label=ai_label
                     )
                 elif plat == "instagram":
                     uploader = InstagramFacebookUploader(cookie_file=custom_cookie_file, account_id=acc_id)
@@ -174,7 +191,9 @@ def dispatch_uploads(
                         caption=caption,
                         title=title,
                         link=link,
-                        share_to_facebook=False
+                        share_to_facebook=False,
+                        thumbnail_path=thumbnail_path,
+                        ai_label=ai_label
                     )
                 elif plat == "youtube":
                     uploader = YouTubeUploader(cookie_file=custom_cookie_file, account_id=acc_id)
@@ -183,7 +202,9 @@ def dispatch_uploads(
                         caption=caption,
                         title=title,
                         link=link,
-                        video_url=video_url
+                        video_url=video_url,
+                        thumbnail_path=thumbnail_path,
+                        ai_label=ai_label
                     )
                 else:
                     uploader_cls = UPLOADER_REGISTRY.get(plat)
@@ -193,7 +214,9 @@ def dispatch_uploads(
                         caption=caption,
                         title=title,
                         link=link,
-                        video_url=video_url
+                        video_url=video_url,
+                        thumbnail_path=thumbnail_path,
+                        ai_label=ai_label
                     )
 
                 res_key = f"{plat}_{acc_id}" if acc_id != "default" else plat
@@ -284,6 +307,9 @@ def main():
     parser.add_argument("--video", type=str, required=True, help="Caminho do arquivo de vídeo .mp4")
     parser.add_argument("--caption", type=str, required=True, help="Texto da legenda e hashtags")
     parser.add_argument("--title", type=str, default="", help="Título do vídeo (usado no YouTube e Pinterest)")
+    parser.add_argument("--thumbnail", type=str, default="", help="Caminho da imagem de capa/thumbnail (.jpg/.png)")
+    parser.add_argument("--ai-label", dest="ai_label", action="store_true", default=True, help="Ativa rótulo de conteúdo gerado por IA nas redes suportadas (padrão)")
+    parser.add_argument("--no-ai-label", dest="ai_label", action="store_false", help="Desativa rótulo automático de conteúdo gerado por IA")
     parser.add_argument("--link", type=str, default="", help="Link de destino externo (usado no Pinterest e Telegram)")
     parser.add_argument("--video-url", type=str, default="", help="URL pública do vídeo (usada no Threads API)")
     parser.add_argument(
@@ -346,7 +372,9 @@ def main():
         delay_seconds=0 if args.dry_run else args.delay,
         facebook_page_id=args.facebook_page_id,
         account_map=account_map,
-        dry_run=args.dry_run
+        dry_run=args.dry_run,
+        thumbnail_path=args.thumbnail or None,
+        ai_label=bool(args.ai_label)
     )
 
     # Se informado post_id (e nao for dry_run) e ao menos uma rede teve sucesso, atualiza status no banco

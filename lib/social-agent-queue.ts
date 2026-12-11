@@ -106,6 +106,9 @@ export const ALLOWED_SOCIAL_EXECUTORS: SocialExecutor[] = ['extension', 'local_a
 export interface SocialJobPayload {
   accountLabel?: string;
   videoUrl?: string;
+  thumbnailPath?: string;
+  thumbnailUrl?: string;
+  aiLabel?: boolean;
   caption?: string;
   title?: string;
   description?: string;
@@ -149,6 +152,9 @@ export interface EnqueueSocialJobInput {
   postId?: string | null;
   scheduledFor?: string | null;
   videoUrl?: string;
+  thumbnailPath?: string;
+  thumbnailUrl?: string;
+  aiLabel?: boolean;
   caption?: string;
   title?: string;
   description?: string;
@@ -315,6 +321,9 @@ export async function enqueueSocialJob(
   const payload: SocialJobPayload = {
     ...(accountLabel ? { accountLabel } : {}),
     ...(input.videoUrl ? { videoUrl: String(input.videoUrl) } : {}),
+    ...(input.thumbnailPath ? { thumbnailPath: String(input.thumbnailPath) } : {}),
+    ...(input.thumbnailUrl ? { thumbnailUrl: String(input.thumbnailUrl) } : {}),
+    ...(input.aiLabel !== undefined ? { aiLabel: Boolean(input.aiLabel) } : {}),
     ...(input.caption !== undefined ? { caption: String(input.caption) } : {}),
     ...(input.title !== undefined ? { title: String(input.title) } : {}),
     ...(input.description !== undefined ? { description: String(input.description) } : {}),

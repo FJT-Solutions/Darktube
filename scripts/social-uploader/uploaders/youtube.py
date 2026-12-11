@@ -47,9 +47,13 @@ class YouTubeUploader(BaseUploader):
 
         video_description = f"{caption}\n\n{link or ''}\n\n#shorts #viral #darktube"
 
+        thumbnail_path = kwargs.get("thumbnail_path")
+        thumb = self.resolve_thumbnail(path, thumbnail_path)
+        ai_label = bool(kwargs.get("ai_label", True))
+
         # Tentativa 1: Via Google API v3 (Oficial, Modo Teste, mais rápido e estável)
         if self.credentials_file.exists():
-            return self._upload_via_api(path, video_title, video_description)
+            return self._upload_via_api(path, video_title, video_description, thumbnail_path=thumb, ai_label=ai_label)
 
         return {
             "success": False,
@@ -60,7 +64,7 @@ class YouTubeUploader(BaseUploader):
             )
         }
 
-    def _upload_via_api(self, path: Path, title: str, description: str) -> Dict[str, Any]:
+    def _upload_via_api(self, path: Path, title: str, description: str, thumbnail_path: Optional[Path] = None, ai_label: bool = True) -> Dict[str, Any]:
         try:
             from google.oauth2.credentials import Credentials
             from googleapiclient.discovery import build
@@ -83,7 +87,8 @@ class YouTubeUploader(BaseUploader):
                 },
                 "status": {
                     "privacyStatus": "public",
-                    "selfDeclaredMadeForKids": False
+                    "selfDeclaredMadeForKids": False,
+                    "containsSyntheticMedia": bool(ai_label)
                 }
             }
 
@@ -109,6 +114,17 @@ class YouTubeUploader(BaseUploader):
             video_id = response.get("id")
             video_url = f"https://youtube.com/shorts/{video_id}"
 
+            if video_id and thumbnail_path and thumbnail_path.exists():
+                try:
+                    mime = "image/png" if thumbnail_path.suffix.lower() == ".png" else "image/jpeg"
+                    youtube.thumbnails().set(
+                        videoId=video_id,
+                        media_body=MediaFileUpload(str(thumbnail_path), mimetype=mime)
+                    ).execute()
+                    print(f"[{self.name.upper()}] 🖼️ Thumbnail aplicada: {thumbnail_path.name}")
+                except Exception as thumb_err:
+                    print(f"[{self.name.upper()}] ⚠️ Aviso ao aplicar thumbnail no YouTube: {thumb_err}")
+
             print(f"[{self.name.upper()}] ✅ Sucesso! Short publicado: {video_url}")
 
             return {
@@ -116,6 +132,7 @@ class YouTubeUploader(BaseUploader):
                 "platform": self.name,
                 "post_url": video_url,
                 "video_id": video_id,
+                "ai_label": bool(ai_label),
                 "error": None
             }
 
