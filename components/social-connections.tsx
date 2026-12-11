@@ -112,7 +112,7 @@ export function SocialConnections() {
     }
 
     const currentPlatAccounts = multiAccounts.filter(a => a.platform === platform && a.connected);
-    const newAccId = currentPlatAccounts.length === 0 ? "default" : `acc_${Date.now().toString(36)}`;
+    const newAccId = `${platform}_${Date.now().toString(36)}`;
     const newAccName = `${platformName} #${currentPlatAccounts.length + 1}`;
 
     setCloudAuthPlatform(platform);
@@ -330,6 +330,18 @@ export function SocialConnections() {
                     {platformAccounts.map((acc) => {
                       const connectedAs = acc.extra?.connectedAs as string | undefined;
                       const connectedEmail = acc.extra?.connectedEmail as string | undefined;
+                      const isGenericName =
+                        !acc.name ||
+                        acc.name.toLowerCase() === "default" ||
+                        /^(?:instagram reels|instagram|tiktok|facebook reels|facebook|youtube shorts|youtube)\s*(?:#\d+|\(principal\)|\(default\))$/i.test(acc.name.trim());
+                      const displayTitle =
+                        connectedAs && (acc.id === "default" || isGenericName)
+                          ? connectedAs
+                          : acc.name || connectedAs || (acc.username && acc.username !== "default" ? acc.username : "Conta Principal");
+                      const subtitleParts = [
+                        connectedAs && connectedAs !== displayTitle ? connectedAs : null,
+                        connectedEmail || null,
+                      ].filter(Boolean) as string[];
                       return (
                       <div 
                         key={acc.id}
@@ -338,19 +350,19 @@ export function SocialConnections() {
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 min-w-0">
                             <span className={`h-2 w-2 rounded-full shrink-0 ${acc.expired ? "bg-amber-400" : "bg-emerald-400"}`} />
-                            <span className="font-semibold text-zinc-200 truncate">
-                              {acc.name || acc.username || "Conta Principal"}
+                            <span className="font-semibold text-zinc-200 truncate" title={displayTitle}>
+                              {displayTitle}
                             </span>
                             {acc.isDefault && (
                               <span className="text-[9px] text-zinc-400 bg-zinc-800 px-1 rounded shrink-0">
-                                Padrão
+                                Principal
                               </span>
                             )}
                           </div>
-                          {(connectedAs || connectedEmail) && (
-                            <p className="text-[10px] text-zinc-400 truncate pl-4 mt-0.5" title={[connectedAs, connectedEmail].filter(Boolean).join(" · ")}>
-                              {connectedAs ? <span className="text-emerald-300/90">{connectedAs}</span> : null}
-                              {connectedAs && connectedEmail ? " · " : null}
+                          {subtitleParts.length > 0 && (
+                            <p className="text-[10px] text-zinc-400 truncate pl-4 mt-0.5" title={subtitleParts.join(" · ")}>
+                              {connectedAs && connectedAs !== displayTitle ? <span className="text-emerald-300/90">{connectedAs}</span> : null}
+                              {connectedAs && connectedAs !== displayTitle && connectedEmail ? " · " : null}
                               {connectedEmail ? <span className="text-sky-300/90">{connectedEmail}</span> : null}
                             </p>
                           )}
@@ -430,7 +442,7 @@ export function SocialConnections() {
                         size="sm"
                         onClick={() => {
                           setImportPlatform(item.key);
-                          setImportAccountId("default");
+                          setImportAccountId(`${item.key}_${Date.now().toString(36)}`);
                           setImportModalOpen(true);
                         }}
                         className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground border border-border/40"

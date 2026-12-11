@@ -32,6 +32,7 @@ Comandos de gerenciamento de perfis (modelo gflow):
 """
 
 import argparse
+import base64
 import contextlib
 import io
 import json
@@ -580,6 +581,74 @@ def detect_account_identity(page: Any, context: Any, platform: str) -> Optional[
     return None
 
 
+def _extract_email_from_gaia_binary(b64_data: str) -> Optional[str]:
+    """
+    Decodifica gaia_cookie.last_list_accounts_binary_data (protobuf em Base64)
+    para extrair o e-mail Google mesmo quando account_info esta vazio (sessao desconectada).
+    """
+    if not b64_data or not isinstance(b64_data, str):
+        return None
+    try:
+        raw = base64.b64decode(b64_data)
+    except Exception:
+        return None
+
+    def _read_varint(buf: bytes, pos: int) -> Tuple[int, int]:
+        val = 0
+        shift = 0
+        while pos < len(buf) and shift < 64:
+            b = buf[pos]
+            pos += 1
+            val |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                return val, pos
+            shift += 7
+        return val, pos
+
+    def _iter_strings(buf: bytes, depth: int = 0) -> List[str]:
+        if depth > 3:
+            return []
+        out: List[str] = []
+        pos = 0
+        n = len(buf)
+        while pos < n:
+            tag, pos = _read_varint(buf, pos)
+            wire = tag & 0x07
+            if wire == 0:
+                _, pos = _read_varint(buf, pos)
+            elif wire == 1:
+                pos += 8
+            elif wire == 2:
+                length, pos = _read_varint(buf, pos)
+                if length < 0 or pos + length > n:
+                    break
+                chunk = buf[pos : pos + length]
+                pos += length
+                try:
+                    txt = chunk.decode("utf-8")
+                    if "@" in txt and "." in txt and re.fullmatch(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", txt.strip()):
+                        out.append(txt.strip())
+                except Exception:
+                    pass
+                out.extend(_iter_strings(chunk, depth + 1))
+            elif wire == 5:
+                pos += 4
+            else:
+                break
+        return out
+
+    found = _iter_strings(raw)
+    if found:
+        return found[0][:120]
+    try:
+        m = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", raw.decode("latin-1", errors="ignore"))
+        if m:
+            return m.group(0)[:120]
+    except Exception:
+        pass
+    return None
+
+
 def read_chrome_profile_email(user_data_dir: Optional[Path]) -> Optional[str]:
     """
     Best-effort: le o e-mail da conta Google registrada no arquivo Preferences do perfil Chromium
@@ -609,9 +678,55 @@ def read_chrome_profile_email(user_data_dir: Optional[Path]) -> Optional[str]:
         signin_em = str((data.get("signin") or {}).get("allowed_username") or "").strip() if isinstance(data.get("signin"), dict) else ""
         if "@" in signin_em and "." in signin_em:
             return signin_em[:120]
+        gaia_cookie = data.get("gaia_cookie")
+        if isinstance(gaia_cookie, dict):
+            gaia_em = _extract_email_from_gaia_binary(str(gaia_cookie.get("last_list_accounts_binary_data") or ""))
+            if gaia_em:
+                return gaia_em
     except Exception:
         return None
     return None
+
+
+def is_chrome_google_session_signed_out(user_data_dir: Optional[Path]) -> bool:
+    """
+    Detecta de forma rapida (sem abrir navegador) se o proprio Chrome registrou que a sessao
+    Google do perfil foi desconectada (fedcm_idp_signin idp-signin-status=false e account_info vazio).
+    """
+    if not user_data_dir:
+        return False
+    prefs_path = Path(user_data_dir) / "Default" / "Preferences"
+    if not prefs_path.is_file():
+        return False
+    try:
+        data = json.loads(prefs_path.read_text(encoding="utf-8", errors="ignore"))
+        if not isinstance(data, dict):
+            return False
+        acct_info = data.get("account_info")
+        if isinstance(acct_info, list) and len(acct_info) > 0:
+            return False
+        fedcm = (
+            ((data.get("profile") or {}).get("content_settings") or {})
+            .get("exceptions", {})
+            .get("fedcm_idp_signin", {})
+        )
+        if not isinstance(fedcm, dict):
+            return False
+        for host_key, entry in fedcm.items():
+            if "accounts.google.com" not in str(host_key).lower() or not isinstance(entry, dict):
+                continue
+            chosen = (entry.get("setting") or {}).get("chosen-objects") if isinstance(entry.get("setting"), dict) else None
+            if isinstance(chosen, list):
+                for obj in chosen:
+                    if (
+                        isinstance(obj, dict)
+                        and "accounts.google.com" in str(obj.get("idp-origin") or "").lower()
+                        and obj.get("idp-signin-status") is False
+                    ):
+                        return True
+    except Exception:
+        return False
+    return False
 
 
 def detect_account_email(
@@ -735,7 +850,14 @@ def has_session_cookie_names_in_sqlite(user_data_dir: Path, platform: str) -> bo
         try:
             cur = conn.cursor()
             where_clauses = " OR ".join(["host_key LIKE ?" for _ in hosts])
-            cur.execute(f"SELECT DISTINCT name FROM cookies WHERE ({where_clauses})", hosts)
+            now_webkit_us = int((time.time() + 11644473600) * 1_000_000)
+            try:
+                cur.execute(
+                    f"SELECT DISTINCT name FROM cookies WHERE ({where_clauses}) AND (expires_utc = 0 OR expires_utc > ?)",
+                    (*hosts, now_webkit_us),
+                )
+            except sqlite3.OperationalError:
+                cur.execute(f"SELECT DISTINCT name FROM cookies WHERE ({where_clauses})", hosts)
             names = {str(row[0]) for row in cur.fetchall() if row and row[0]}
         finally:
             conn.close()
@@ -769,6 +891,8 @@ def check_profile_logged_in_fast(profile: Dict[str, Any], platform: str) -> bool
 
     acc_id = sanitize_account_id(str(profile.get("account_id") or "default"))
     user_data_dir = Path(profile.get("user_data_dir") or (PROFILES_BASE_DIR / acc_id))
+    if plat == "youtube" and is_chrome_google_session_signed_out(user_data_dir):
+        return False
     if has_session_cookie_names_in_sqlite(user_data_dir, plat):
         return True
 

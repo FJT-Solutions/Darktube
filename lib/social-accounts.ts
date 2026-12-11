@@ -165,6 +165,16 @@ export async function getSocialAccounts(userId?: string): Promise<SocialAccount[
   return result;
 }
 
+const GENERIC_ACCOUNT_NAME_RE =
+  /^(?:instagram reels|instagram|tiktok|facebook reels|facebook|youtube shorts|youtube|pinterest|kwai|threads|telegram)\s*(?:#\d+|\(principal\)|\(default\))$/i;
+
+export function isGenericSocialAccountName(name?: string | null): boolean {
+  const clean = String(name || '').trim();
+  if (!clean) return true;
+  if (clean.toLowerCase() === 'default' || clean.toLowerCase() === '@default') return true;
+  return GENERIC_ACCOUNT_NAME_RE.test(clean);
+}
+
 export function findSocialAccountLabel(
   accounts: SocialAccount[],
   platform: string,
@@ -176,7 +186,18 @@ export function findSocialAccountLabel(
     (a) => a.platform === cleanPlat && (a.id === cleanId || a.username === cleanId),
   );
   if (!found) return undefined;
-  return found.name || (found.username ? `@${found.username.replace(/^@+/, '')}` : undefined);
+  const connectedAs = typeof found.extra?.connectedAs === 'string' ? found.extra.connectedAs.trim() : '';
+  if (connectedAs && (found.id === 'default' || isGenericSocialAccountName(found.name))) {
+    return connectedAs;
+  }
+  if (found.name && !isGenericSocialAccountName(found.name)) {
+    return found.name;
+  }
+  if (connectedAs) return connectedAs;
+  if (found.username && found.username.toLowerCase() !== 'default') {
+    return `@${found.username.replace(/^@+/, '')}`;
+  }
+  return found.name || undefined;
 }
 
 /**

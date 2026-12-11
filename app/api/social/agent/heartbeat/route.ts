@@ -8,7 +8,7 @@ import {
   type SocialExecutor,
   type SocialPlatform,
 } from '@/lib/social-agent-queue';
-import { getSocialAccounts, saveSocialAccount } from '@/lib/social-accounts';
+import { getSocialAccounts, isGenericSocialAccountName, saveSocialAccount } from '@/lib/social-accounts';
 
 export const dynamic = 'force-dynamic';
 
@@ -101,20 +101,30 @@ export async function POST(request: Request) {
                 : Boolean(prof.needsLogin);
             const connectedAs = prof.identities[plat] || found?.extra?.connectedAs;
             const connectedEmail = prof.emails[plat] || found?.extra?.connectedEmail;
+            const nextName =
+              connectedAs && (!found?.name || isGenericSocialAccountName(found.name))
+                ? connectedAs
+                : found?.name || prof.label || `${plat.toUpperCase()} (${prof.id})`;
+            const nextUsername =
+              connectedAs && (!found?.username || found.username === 'default' || found.username === prof.id)
+                ? connectedAs
+                : found?.username || (prof.id !== 'default' ? prof.id : undefined);
             if (
               !found ||
               !found.connected ||
               found.hasProxy !== prof.hasProxy ||
               Boolean(found.needsLogin) !== platNeedsLogin ||
               Boolean(found.expired) !== platNeedsLogin ||
+              found.name !== nextName ||
+              (nextUsername && found.username !== nextUsername) ||
               (connectedAs && found.extra?.connectedAs !== connectedAs) ||
               (connectedEmail && found.extra?.connectedEmail !== connectedEmail)
             ) {
               await saveSocialAccount(user.id, {
                 id: prof.id,
                 platform: plat,
-                name: found?.name || prof.label || `${plat.toUpperCase()} (${prof.id})`,
-                username: found?.username || prof.id,
+                name: nextName,
+                username: nextUsername,
                 connected: true,
                 expired: platNeedsLogin,
                 needsLogin: platNeedsLogin,

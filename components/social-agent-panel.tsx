@@ -216,7 +216,8 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
           : choice === "vps"
           ? "Servidor VPS"
           : `Padrão Global (${publishMode === "extension" ? "Residencial" : "VPS"})`;
-      toast.success(`Modo de @${accountId} (${platform.toUpperCase()}) atualizado para: ${label}`);
+      const dispTarget = resolveAccountDisplay(platform, accountId).primaryTitle;
+      toast.success(`Modo de ${dispTarget} (${platform.toUpperCase()}) atualizado para: ${label}`);
     } catch (err: unknown) {
       toast.error(err instanceof Error ? err.message : "Erro ao atualizar modo da conta.");
     } finally {
@@ -270,8 +271,9 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || "Falha ao pedir o login.");
+      const displayTarget = label || (accountId !== "default" ? `@${accountId}` : platform.toUpperCase());
       if (agentOnline) {
-        toast.success(`Pedido enviado! Uma janela do navegador vai abrir no seu PC para o login de @${accountId}.`);
+        toast.success(`Pedido enviado! Uma janela do navegador vai abrir no seu PC para o login de ${displayTarget}.`);
       } else {
         toast.warning(
           "Pedido guardado, mas o agente local está offline. Abra o agente no seu PC (ou use Parear agente local) e a janela de login abre sozinha."
@@ -388,17 +390,57 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
     return false;
   };
 
-  const accountsNeedingLogin: Array<{ id: string; platform: string; label: string }> = [];
+  const isGenericAccountLabel = (name?: string | null): boolean => {
+    const clean = String(name || "").trim();
+    if (!clean) return true;
+    if (clean.toLowerCase() === "default" || clean.toLowerCase() === "@default") return true;
+    return /^(?:instagram reels|instagram|tiktok|facebook reels|facebook|youtube shorts|youtube|pinterest|kwai|threads|telegram)\s*(?:#\d+|\(principal\)|\(default\))$/i.test(clean);
+  };
+
+  const resolveAccountDisplay = (
+    platform: string,
+    accountId: string,
+    acc?: RegisteredAccount,
+    fallbackLabel?: string | null,
+  ) => {
+    const agentProfile = localAgentProfiles.find((p) => p.id === accountId);
+    const matchedAcc = acc || accounts.find((a) => a.platform === platform && a.id === accountId);
+    const connectedAs = agentProfile?.identities?.[platform] || matchedAcc?.extra?.connectedAs;
+    const connectedEmail = agentProfile?.emails?.[platform] || matchedAcc?.extra?.connectedEmail;
+    const rawName = matchedAcc?.name || fallbackLabel || "";
+    const isDefaultId = accountId === "default";
+
+    const primaryTitle =
+      connectedAs && (isDefaultId || isGenericAccountLabel(rawName))
+        ? connectedAs
+        : rawName && !isGenericAccountLabel(rawName)
+        ? rawName
+        : connectedAs || rawName || (!isDefaultId ? `@${accountId}` : "Conta Principal");
+
+    const secondaryHandle = isDefaultId
+      ? connectedAs && connectedAs !== primaryTitle
+        ? connectedAs
+        : null
+      : `@${accountId}` !== primaryTitle && accountId !== primaryTitle
+      ? `@${accountId}`
+      : null;
+
+    return { primaryTitle, secondaryHandle, connectedAs, connectedEmail, isDefaultId };
+  };
+
+  const accountsNeedingLogin: Array<{ id: string; platform: string; label: string; email?: string }> = [];
   const seenNeedsLogin = new Set<string>();
   for (const acc of supportedAccounts) {
     if (isAccountNeedingLogin(acc.platform, acc.id, acc)) {
       const k = `${acc.platform}:${acc.id}`;
       if (!seenNeedsLogin.has(k)) {
         seenNeedsLogin.add(k);
+        const disp = resolveAccountDisplay(acc.platform, acc.id, acc);
         accountsNeedingLogin.push({
           id: acc.id,
           platform: acc.platform,
-          label: acc.name || acc.id,
+          label: disp.primaryTitle,
+          email: disp.connectedEmail,
         });
       }
     }
@@ -414,10 +456,12 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
       const k = `${pl}:${prof.id}`;
       if (!seenNeedsLogin.has(k)) {
         seenNeedsLogin.add(k);
+        const disp = resolveAccountDisplay(pl, prof.id, undefined, prof.label);
         accountsNeedingLogin.push({
           id: prof.id,
           platform: pl,
-          label: prof.label || prof.id,
+          label: disp.primaryTitle,
+          email: disp.connectedEmail,
         });
       }
     }
@@ -540,7 +584,9 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
               <p className="font-bold text-rose-300 flex items-center gap-1.5 text-[11px]">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 Sessão caída / Precisa de login:{" "}
-                {accountsNeedingLogin.map((a) => `@${a.id} (${a.platform.toUpperCase()})`).join(", ")}
+                {accountsNeedingLogin
+                  .map((a) => `${a.label}${a.email ? ` · ${a.email}` : ""} (${a.platform.toUpperCase()})`)
+                  .join(", ")}
               </p>
               <code className="block text-[10px] font-mono text-rose-200/90 truncate">{loginAllCmd}</code>
             </div>
@@ -567,6 +613,7 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
               const explicit = accountModes[key] || accountModes[acc.id];
               const selectVal: AccountModeChoice = explicit === "extension" || explicit === "vps" ? explicit : "default";
               const needsLogin = isAccountNeedingLogin(acc.platform, acc.id, acc);
+              const disp = resolveAccountDisplay(acc.platform, acc.id, acc);
               return (
                 <div
                   key={key}
@@ -575,8 +622,11 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                   }`}
                 >
                   <span className="font-bold uppercase text-primary">{acc.platform}</span>
-                  <span className="text-foreground font-medium truncate max-w-[110px]" title={`${acc.name} (@${acc.id})`}>
-                    {acc.name || acc.id}
+                  <span
+                    className="text-foreground font-medium truncate max-w-[140px]"
+                    title={[disp.primaryTitle, disp.connectedEmail].filter(Boolean).join(" · ")}
+                  >
+                    {disp.primaryTitle}
                   </span>
                   {needsLogin ? (
                     <span className="text-[9px] font-bold text-rose-300 bg-rose-500/15 px-1 rounded">
@@ -589,7 +639,7 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                   )}
                   <button
                     type="button"
-                    onClick={() => requestConnect(acc.platform, acc.id, acc.name)}
+                    onClick={() => requestConnect(acc.platform, acc.id, disp.primaryTitle)}
                     className="text-[9px] font-semibold text-sky-300 hover:text-sky-200 underline underline-offset-2"
                     title="Abre a janela de login desta conta no seu PC"
                   >
@@ -763,7 +813,7 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                     variant="outline"
                     className="text-[10px] border-rose-500/50 bg-rose-500/20 text-rose-200 font-semibold"
                   >
-                    {item.platform.toUpperCase()} · @{item.id}
+                    {item.platform.toUpperCase()} · {item.label}{item.email ? ` (${item.email})` : ""}
                   </Badge>
                 ))}
               </div>
@@ -896,9 +946,8 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                 const isOnlineInLocalAgent = Boolean(localAgent?.online && localAgentAccounts.includes(acc.id));
                 const needsLogin = isAccountNeedingLogin(acc.platform, acc.id, acc);
                 const loginCmd = `python scripts/social-uploader/local_social_agent.py --login ${acc.id} --platform ${acc.platform}`;
-                const agentProfile = localAgentProfiles.find((p) => p.id === acc.id);
-                const connectedAs = agentProfile?.identities?.[acc.platform] || acc.extra?.connectedAs;
-                const connectedEmail = agentProfile?.emails?.[acc.platform] || acc.extra?.connectedEmail;
+                const disp = resolveAccountDisplay(acc.platform, acc.id, acc);
+                const { primaryTitle, secondaryHandle, connectedAs, connectedEmail, isDefaultId } = disp;
 
                 return (
                   <div
@@ -913,29 +962,51 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                           <Badge variant="outline" className="text-[9px] uppercase font-bold px-1.5 py-0 shrink-0">
                             {acc.platform}
                           </Badge>
-                          <span className="font-bold text-foreground truncate">{acc.name || acc.id}</span>
-                          <span className="text-[10px] font-mono text-muted-foreground truncate">@{acc.id}</span>
+                          <span className="font-bold text-foreground truncate" title={primaryTitle}>
+                            {primaryTitle}
+                          </span>
+                          {secondaryHandle && (
+                            <span className="text-[10px] font-mono text-muted-foreground truncate">
+                              {secondaryHandle}
+                            </span>
+                          )}
+                          {isDefaultId && !connectedAs && (
+                            <span className="text-[10px] text-amber-300/80 truncate">
+                              (sem @ identificado)
+                            </span>
+                          )}
                         </div>
-                        {!needsLogin && (
-                          <div className="mt-1 space-y-0.5 min-w-0">
+                        <div className="mt-1 space-y-0.5 min-w-0">
+                          {needsLogin ? (
+                            <p className="text-[10px] text-rose-300/90 truncate" title={connectedAs || undefined}>
+                              {connectedAs
+                                ? `Sessão desconectada · Conta: ${connectedAs}`
+                                : "Sessão desconectada (clique em Reconectar)"}
+                            </p>
+                          ) : (
                             <p className="text-[10px] text-emerald-300/90 truncate" title={connectedAs || undefined}>
                               {connectedAs
                                 ? `Logada como ${connectedAs}`
                                 : "Conta logada não identificada (clique em Reconectar para ler)"}
                             </p>
-                            {connectedEmail ? (
-                              <p className="text-[10px] text-sky-300/90 flex items-center gap-1 truncate" title={connectedEmail}>
-                                <Mail className="h-3 w-3 shrink-0 text-sky-400" />
-                                <span className="truncate">{connectedEmail}</span>
-                              </p>
-                            ) : (
-                              <p className="text-[10px] text-muted-foreground/80 flex items-center gap-1 truncate">
-                                <Mail className="h-3 w-3 shrink-0 opacity-60" />
-                                <span className="truncate">E-mail não detectado (clique em Reconectar para ler)</span>
-                              </p>
-                            )}
-                          </div>
-                        )}
+                          )}
+                          {connectedEmail ? (
+                            <p
+                              className={`text-[10px] flex items-center gap-1 truncate ${
+                                needsLogin ? "text-amber-300/95" : "text-sky-300/90"
+                              }`}
+                              title={connectedEmail}
+                            >
+                              <Mail className={`h-3 w-3 shrink-0 ${needsLogin ? "text-amber-400" : "text-sky-400"}`} />
+                              <span className="truncate">{connectedEmail}</span>
+                            </p>
+                          ) : (
+                            <p className="text-[10px] text-muted-foreground/80 flex items-center gap-1 truncate">
+                              <Mail className="h-3 w-3 shrink-0 opacity-60" />
+                              <span className="truncate">E-mail não detectado (clique em Reconectar para ler)</span>
+                            </p>
+                          )}
+                        </div>
                         {acc.platform === "facebook" && facebookPages.length > 0 && (
                           <details className="mt-1 group">
                             <summary className="cursor-pointer text-[10px] text-sky-300 select-none">
@@ -999,7 +1070,7 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                           type="button"
                           variant="outline"
                           size="sm"
-                          onClick={() => requestConnect(acc.platform, acc.id, acc.name)}
+                          onClick={() => requestConnect(acc.platform, acc.id, primaryTitle)}
                           className="h-6 px-2 text-[10px] gap-1 border-sky-500/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
                           title="Abre a janela de login desta conta no seu PC"
                         >
@@ -1009,9 +1080,9 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                           type="button"
                           variant="ghost"
                           size="sm"
-                          onClick={() => copyCommand(loginCmd, `Comando de login para @${acc.id}`)}
+                          onClick={() => copyCommand(loginCmd, `Comando de login para ${primaryTitle}`)}
                           className="h-6 px-2 text-[10px] gap-1 text-sky-400 hover:text-sky-300 hover:bg-sky-500/10"
-                          title={`Copiar comando para abrir o perfil persistente de @${acc.id} no navegador real`}
+                          title={`Copiar comando para abrir o perfil persistente de ${primaryTitle} no navegador real`}
                         >
                           <Copy className="h-2.5 w-2.5" />
                           Comando Login
@@ -1060,7 +1131,18 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
             <div className="space-y-1 max-h-44 overflow-y-auto pr-1 min-w-0">
               {status.recentJobs.slice(0, 8).map((job) => {
                 const jobLabel = job.account_label || job.payload?.accountLabel;
-                const fullText = `${job.platform.toUpperCase()} · ${job.action} · @${job.account_id}${jobLabel && jobLabel !== job.account_id ? ` (${jobLabel})` : ""} · [${job.executor}]${job.error_message ? ` — ${job.error_message}` : ""}`;
+                const jobDisp = resolveAccountDisplay(job.platform, job.account_id, undefined, jobLabel);
+                const jobAccountText = jobDisp.primaryTitle;
+                const jobExtra =
+                  jobDisp.connectedEmail
+                    ? ` (${jobDisp.connectedEmail})`
+                    : jobLabel &&
+                      jobLabel !== job.account_id &&
+                      jobLabel !== jobAccountText &&
+                      !isGenericAccountLabel(jobLabel)
+                    ? ` (${jobLabel})`
+                    : "";
+                const fullText = `${job.platform.toUpperCase()} · ${job.action} · ${jobAccountText}${jobExtra} · [${job.executor}]${job.error_message ? ` — ${job.error_message}` : ""}`;
                 return (
                   <div
                     key={job.id}
@@ -1068,8 +1150,8 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                   >
                     <span className="truncate min-w-0 flex-1" title={fullText}>
                       <strong className="uppercase">{job.platform}</strong> · {job.action} ·{" "}
-                      <span className="font-mono font-semibold">@{job.account_id}</span>
-                      {jobLabel && jobLabel !== job.account_id ? ` (${jobLabel})` : ""} ·{" "}
+                      <span className="font-mono font-semibold">{jobAccountText}</span>
+                      {jobExtra} ·{" "}
                       <span className="text-muted-foreground">[{job.executor}]</span>
                       {job.error_message ? ` — ${job.error_message}` : ""}
                     </span>
@@ -1209,11 +1291,27 @@ export function ArchivePostButton({
                 className="w-full h-8 rounded-md border border-input bg-secondary/40 px-2.5 text-xs mb-1"
               >
                 <option value="">Selecionar perfil registrado...</option>
-                {platformAccounts.map((acc) => (
-                  <option key={acc.id} value={acc.id}>
-                    {acc.name} (@{acc.id})
-                  </option>
-                ))}
+                {platformAccounts.map((acc) => {
+                  const connectedAs = acc.extra?.connectedAs;
+                  const connectedEmail = acc.extra?.connectedEmail;
+                  const primary =
+                    connectedAs &&
+                    (acc.id === "default" ||
+                      !acc.name ||
+                      /^(?:instagram reels|instagram|tiktok|facebook reels|facebook|youtube shorts|youtube)\s*(?:#\d+|\(principal\)|\(default\))$/i.test(acc.name.trim()))
+                      ? connectedAs
+                      : acc.name || connectedAs || (acc.id !== "default" ? `@${acc.id}` : "Conta Principal");
+                  const suffix = connectedEmail
+                    ? ` (${connectedEmail})`
+                    : acc.id !== "default" && `@${acc.id}` !== primary && acc.id !== primary
+                    ? ` (@${acc.id})`
+                    : "";
+                  return (
+                    <option key={acc.id} value={acc.id}>
+                      {primary}{suffix}
+                    </option>
+                  );
+                })}
               </select>
             )}
             <Input

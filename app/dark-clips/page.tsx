@@ -5406,9 +5406,27 @@ export default function DarkClipsPage() {
                                         : acc.localProfile
                                         ? " · [Perfil Local]"
                                         : "";
+                                    const connectedAs = acc.extra?.connectedAs as string | undefined;
+                                    const connectedEmail = acc.extra?.connectedEmail as string | undefined;
+                                    const rawName = acc.name || acc.accountName || "";
+                                    const isGeneric =
+                                      !rawName ||
+                                      /^(?:instagram reels|instagram|tiktok|facebook reels|facebook|youtube shorts|youtube)\s*(?:#\d+|\(principal\)|\(default\))$/i.test(rawName.trim());
+                                    const primaryLabel =
+                                      connectedAs && (acc.id === "default" || isGeneric)
+                                        ? connectedAs
+                                        : rawName || connectedAs || (acc.id !== "default" ? `@${acc.id}` : "Conta Principal");
+                                    const extraTag =
+                                      connectedEmail
+                                        ? ` (${connectedEmail})`
+                                        : connectedAs && connectedAs !== primaryLabel
+                                        ? ` (${connectedAs})`
+                                        : acc.id !== "default" && `@${acc.id}` !== primaryLabel && acc.id !== primaryLabel
+                                        ? ` (@${acc.id})`
+                                        : "";
                                     return (
                                       <option key={acc.id} value={acc.id}>
-                                        {acc.name || acc.accountName || "Conta"} (@{acc.id}){modeTag}
+                                        {primaryLabel}{extraTag}{modeTag}
                                       </option>
                                     );
                                   })}
@@ -6128,11 +6146,31 @@ export default function DarkClipsPage() {
                             {platAccounts.length > 1 && (
                               <option value="all">Todas as contas de {plat.toUpperCase()} ({platAccounts.length})</option>
                             )}
-                            {platAccounts.map((acc) => (
-                              <option key={acc.id} value={acc.id}>
-                                {acc.name || acc.id} (@{acc.id})
-                              </option>
-                            ))}
+                            {platAccounts.map((acc) => {
+                              const connectedAs = acc.extra?.connectedAs as string | undefined;
+                              const connectedEmail = acc.extra?.connectedEmail as string | undefined;
+                              const rawName = acc.name || "";
+                              const isGeneric =
+                                !rawName ||
+                                /^(?:instagram reels|instagram|tiktok|facebook reels|facebook|youtube shorts|youtube)\s*(?:#\d+|\(principal\)|\(default\))$/i.test(rawName.trim());
+                              const primaryLabel =
+                                connectedAs && (acc.id === "default" || isGeneric)
+                                  ? connectedAs
+                                  : rawName || connectedAs || (acc.id !== "default" ? `@${acc.id}` : "Conta Principal");
+                              const extraTag =
+                                connectedEmail
+                                  ? ` (${connectedEmail})`
+                                  : connectedAs && connectedAs !== primaryLabel
+                                  ? ` (${connectedAs})`
+                                  : acc.id !== "default" && `@${acc.id}` !== primaryLabel && acc.id !== primaryLabel
+                                  ? ` (@${acc.id})`
+                                  : "";
+                              return (
+                                <option key={acc.id} value={acc.id}>
+                                  {primaryLabel}{extraTag}
+                                </option>
+                              );
+                            })}
                           </select>
                         </div>
                       );
