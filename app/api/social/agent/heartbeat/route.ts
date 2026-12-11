@@ -66,8 +66,18 @@ export async function POST(request: Request) {
                 }
               }
             }
+            const emails: Record<string, string> = {};
+            if (p.emails && typeof p.emails === 'object') {
+              for (const [k, v] of Object.entries(p.emails as Record<string, unknown>)) {
+                const plat = k.toLowerCase();
+                if (ALLOWED_SOCIAL_PLATFORMS.includes(plat as SocialPlatform) && typeof v === 'string' && v.trim()) {
+                  emails[plat] = v.trim().slice(0, 120);
+                }
+              }
+            }
             return {
               identities,
+              emails,
               id,
               label,
               platforms: platforms.length > 0 ? platforms : ALLOWED_SOCIAL_PLATFORMS,
@@ -89,12 +99,16 @@ export async function POST(request: Request) {
               prof.needsLoginPlatforms.length > 0
                 ? prof.needsLoginPlatforms.includes(plat)
                 : Boolean(prof.needsLogin);
+            const connectedAs = prof.identities[plat] || found?.extra?.connectedAs;
+            const connectedEmail = prof.emails[plat] || found?.extra?.connectedEmail;
             if (
               !found ||
               !found.connected ||
               found.hasProxy !== prof.hasProxy ||
               Boolean(found.needsLogin) !== platNeedsLogin ||
-              Boolean(found.expired) !== platNeedsLogin
+              Boolean(found.expired) !== platNeedsLogin ||
+              (connectedAs && found.extra?.connectedAs !== connectedAs) ||
+              (connectedEmail && found.extra?.connectedEmail !== connectedEmail)
             ) {
               await saveSocialAccount(user.id, {
                 id: prof.id,
@@ -111,6 +125,8 @@ export async function POST(request: Request) {
                   localProfile: true,
                   hasProxy: prof.hasProxy,
                   needsLogin: platNeedsLogin,
+                  ...(connectedAs ? { connectedAs } : {}),
+                  ...(connectedEmail ? { connectedEmail } : {}),
                 },
               });
             }

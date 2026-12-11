@@ -9,6 +9,7 @@ import {
   Copy,
   Laptop,
   Loader2,
+  Mail,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -46,6 +47,7 @@ interface AgentProfileInfo {
   needsLoginPlatforms?: string[];
   authStatus?: "logged_in" | "needs_login";
   identities?: Record<string, string>;
+  emails?: Record<string, string>;
 }
 
 interface AgentInfo {
@@ -74,6 +76,10 @@ interface RegisteredAccount {
   publishMode?: PublishMode;
   localProfile?: boolean;
   hasProxy?: boolean;
+  extra?: {
+    connectedAs?: string;
+    connectedEmail?: string;
+  };
 }
 
 interface RecentJob {
@@ -609,18 +615,18 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
   }
 
   return (
-    <Card className="border-sky-500/30 bg-sky-500/[0.03]">
-      <CardHeader className="p-4 pb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-        <div>
-          <CardTitle className="text-sm font-bold flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-sky-400" />
+    <Card className="border-sky-500/30 bg-sky-500/[0.03] min-w-0 w-full overflow-hidden">
+      <CardHeader className="p-4 pb-3 flex flex-col xl:flex-row xl:items-start justify-between gap-3 min-w-0">
+        <div className="min-w-0">
+          <CardTitle className="text-sm font-bold flex items-center gap-2 flex-wrap">
+            <ShieldCheck className="h-4 w-4 text-sky-400 shrink-0" />
             Agente Social Multi-Contas & Multi-Redes (Modelo gflow · Perfis Persistentes)
           </CardTitle>
           <CardDescription className="text-xs mt-0.5">
             Cada conta opera em um perfil de navegador persistente isolado (`user-data-dir` próprio + proxy opcional local), sem trocar de conta e sem enviar cookies/proxies ao banco.
           </CardDescription>
         </div>
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap shrink-0">
           <Button
             type="button"
             variant="outline"
@@ -739,7 +745,7 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
         </div>
       </CardHeader>
 
-      <CardContent className="p-4 pt-1 space-y-4">
+      <CardContent className="p-4 pt-1 space-y-4 min-w-0">
         {offlineBanner}
         {pairPanel}
         {/* Alerta de Sessão Caída / Contas que Precisam de Login */}
@@ -781,8 +787,8 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
         )}
 
         {/* Comando 1-Clique: Sincronizar Contas do DarkTube + Login Sequencial */}
-        <div className="p-2.5 rounded-xl border border-sky-500/30 bg-zinc-950/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div className="space-y-0.5 min-w-0">
+        <div className="p-2.5 rounded-xl border border-sky-500/30 bg-zinc-950/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
+          <div className="space-y-0.5 min-w-0 flex-1">
             <span className="text-[11px] font-semibold text-sky-300 flex items-center gap-1.5">
               <Terminal className="h-3.5 w-3.5 text-sky-400 shrink-0" />
               Sincronizar contas do DarkTube e logar sequencialmente (1 comando):
@@ -802,8 +808,8 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
         </div>
 
         {/* Barra de Status Online + Modo Global Padrão */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 p-3 rounded-xl border border-border/60 bg-card/60">
-          <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 p-3 rounded-xl border border-border/60 bg-card/60 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap min-w-0">
             <Badge
               variant="outline"
               className={`text-[11px] gap-1 ${
@@ -837,7 +843,7 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
             </Badge>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
             <span className="text-[11px] text-muted-foreground mr-1 hidden sm:inline">Modo Padrão:</span>
             <Button
               type="button"
@@ -865,10 +871,10 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
         </div>
 
         {/* Tabela de Modo por Conta (Residencial x VPS por Conta) */}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-2">
+        <div className="space-y-2 min-w-0">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
             <p className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wide flex items-center gap-1.5">
-              <Users className="h-3.5 w-3.5 text-sky-400" />
+              <Users className="h-3.5 w-3.5 text-sky-400 shrink-0" />
               Roteamento por Conta: Residencial (Perfil Local) × Servidor VPS ({supportedAccounts.length})
             </p>
             <span className="text-[10px] text-muted-foreground">
@@ -881,7 +887,7 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
               <span>Nenhuma conta social registrada ainda. Clique em &quot;+ Perfil Local&quot; acima ou conecte abaixo.</span>
             </div>
           ) : (
-            <div className="grid gap-2 sm:grid-cols-2">
+            <div className="grid gap-2.5 grid-cols-1 xl:grid-cols-2 min-w-0">
               {supportedAccounts.map((acc) => {
                 const key = `${acc.platform}:${acc.id}`;
                 const explicit = accountModes[key] || accountModes[acc.id];
@@ -890,30 +896,45 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                 const isOnlineInLocalAgent = Boolean(localAgent?.online && localAgentAccounts.includes(acc.id));
                 const needsLogin = isAccountNeedingLogin(acc.platform, acc.id, acc);
                 const loginCmd = `python scripts/social-uploader/local_social_agent.py --login ${acc.id} --platform ${acc.platform}`;
-                const connectedAs = localAgentProfiles.find((p) => p.id === acc.id)?.identities?.[acc.platform];
+                const agentProfile = localAgentProfiles.find((p) => p.id === acc.id);
+                const connectedAs = agentProfile?.identities?.[acc.platform] || acc.extra?.connectedAs;
+                const connectedEmail = agentProfile?.emails?.[acc.platform] || acc.extra?.connectedEmail;
 
                 return (
                   <div
                     key={key}
-                    className={`p-2.5 rounded-xl border bg-background/70 flex flex-col justify-between gap-2 text-xs ${
+                    className={`p-3 rounded-xl border bg-background/70 flex flex-col justify-between gap-2 text-xs min-w-0 overflow-hidden ${
                       needsLogin ? "border-rose-500/50 bg-rose-500/[0.04]" : "border-border/60"
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <Badge variant="outline" className="text-[9px] uppercase font-bold px-1.5 py-0">
+                    <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                          <Badge variant="outline" className="text-[9px] uppercase font-bold px-1.5 py-0 shrink-0">
                             {acc.platform}
                           </Badge>
                           <span className="font-bold text-foreground truncate">{acc.name || acc.id}</span>
-                          <span className="text-[10px] font-mono text-muted-foreground">@{acc.id}</span>
+                          <span className="text-[10px] font-mono text-muted-foreground truncate">@{acc.id}</span>
                         </div>
                         {!needsLogin && (
-                          <p className="text-[10px] mt-0.5 text-emerald-300/90 truncate">
-                            {connectedAs
-                              ? `Logada como ${connectedAs}`
-                              : "Conta logada não identificada (clique em Reconectar para ler)"}
-                          </p>
+                          <div className="mt-1 space-y-0.5 min-w-0">
+                            <p className="text-[10px] text-emerald-300/90 truncate" title={connectedAs || undefined}>
+                              {connectedAs
+                                ? `Logada como ${connectedAs}`
+                                : "Conta logada não identificada (clique em Reconectar para ler)"}
+                            </p>
+                            {connectedEmail ? (
+                              <p className="text-[10px] text-sky-300/90 flex items-center gap-1 truncate" title={connectedEmail}>
+                                <Mail className="h-3 w-3 shrink-0 text-sky-400" />
+                                <span className="truncate">{connectedEmail}</span>
+                              </p>
+                            ) : (
+                              <p className="text-[10px] text-muted-foreground/80 flex items-center gap-1 truncate">
+                                <Mail className="h-3 w-3 shrink-0 opacity-60" />
+                                <span className="truncate">E-mail não detectado (clique em Reconectar para ler)</span>
+                              </p>
+                            )}
+                          </div>
                         )}
                         {acc.platform === "facebook" && facebookPages.length > 0 && (
                           <details className="mt-1 group">
@@ -962,7 +983,7 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1 shrink-0">
+                      <div className="flex items-center gap-1 flex-wrap shrink-0">
                         <span
                           className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
                             needsLogin
@@ -998,8 +1019,8 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-border/40">
-                      <span className="text-[10px] text-muted-foreground">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-border/40 min-w-0">
+                      <span className="text-[10px] text-muted-foreground min-w-0 truncate">
                         Efetivo:{" "}
                         <strong className={effectiveMode === "extension" ? "text-sky-400" : "text-purple-400"}>
                           {effectiveMode === "extension"
@@ -1014,7 +1035,7 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
                         value={selectVal}
                         disabled={savingAccountKey === key}
                         onChange={(e) => handleAccountModeChange(acc.platform, acc.id, e.target.value as AccountModeChoice)}
-                        className="h-7 rounded-md border border-input bg-card px-2 text-[11px] font-semibold cursor-pointer"
+                        className="h-7 max-w-full min-w-0 rounded-md border border-input bg-card px-2 text-[11px] font-semibold cursor-pointer"
                       >
                         <option value="default">
                           Padrão Global ({publishMode === "extension" ? "Residencial" : "VPS"})
@@ -1032,19 +1053,20 @@ export function SocialAgentPanel({ compact = false }: { compact?: boolean }) {
 
         {/* Histórico recente de jobs */}
         {status.recentJobs.length > 0 && (
-          <div className="space-y-1.5">
+          <div className="space-y-1.5 min-w-0">
             <p className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wide">
               Últimos jobs sociais ({status.recentJobs.length})
             </p>
-            <div className="space-y-1 max-h-44 overflow-y-auto pr-1">
+            <div className="space-y-1 max-h-44 overflow-y-auto pr-1 min-w-0">
               {status.recentJobs.slice(0, 8).map((job) => {
                 const jobLabel = job.account_label || job.payload?.accountLabel;
+                const fullText = `${job.platform.toUpperCase()} · ${job.action} · @${job.account_id}${jobLabel && jobLabel !== job.account_id ? ` (${jobLabel})` : ""} · [${job.executor}]${job.error_message ? ` — ${job.error_message}` : ""}`;
                 return (
                   <div
                     key={job.id}
-                    className="text-[11px] px-2.5 py-1.5 rounded-lg border border-border/50 bg-background/60 flex items-center justify-between gap-2"
+                    className="text-[11px] px-2.5 py-1.5 rounded-lg border border-border/50 bg-background/60 flex items-center justify-between gap-2 min-w-0"
                   >
-                    <span className="truncate">
+                    <span className="truncate min-w-0 flex-1" title={fullText}>
                       <strong className="uppercase">{job.platform}</strong> · {job.action} ·{" "}
                       <span className="font-mono font-semibold">@{job.account_id}</span>
                       {jobLabel && jobLabel !== job.account_id ? ` (${jobLabel})` : ""} ·{" "}

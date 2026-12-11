@@ -238,9 +238,9 @@ export function SocialConnections() {
   const totalConnectedAccounts = multiAccounts.filter(a => a.connected).length;
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
+    <div className="space-y-6 min-w-0 w-full">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0">
+        <div className="min-w-0">
           <h2 className="text-lg font-bold tracking-tight flex items-center gap-2">
             <span>Redes Sociais & Multi-Contas</span>
             <Badge variant="outline" className="border-red-500/30 text-red-400 bg-red-500/10 text-[10px] font-bold">
@@ -327,20 +327,32 @@ export function SocialConnections() {
                 {/* Lista de Contas Conectadas desta Rede */}
                 {platformAccounts.length > 0 && (
                   <div className="space-y-1.5 pt-1">
-                    {platformAccounts.map((acc) => (
+                    {platformAccounts.map((acc) => {
+                      const connectedAs = acc.extra?.connectedAs as string | undefined;
+                      const connectedEmail = acc.extra?.connectedEmail as string | undefined;
+                      return (
                       <div 
                         key={acc.id}
-                        className="flex items-center justify-between p-2 rounded-lg bg-zinc-900/70 border border-zinc-800 text-xs"
+                        className="flex items-center justify-between gap-2 p-2 rounded-lg bg-zinc-900/70 border border-zinc-800 text-xs min-w-0"
                       >
-                        <div className="flex items-center gap-2 truncate mr-2">
-                          <span className={`h-2 w-2 rounded-full shrink-0 ${acc.expired ? "bg-amber-400" : "bg-emerald-400"}`} />
-                          <span className="font-semibold text-zinc-200 truncate">
-                            {acc.name || acc.username || "Conta Principal"}
-                          </span>
-                          {acc.isDefault && (
-                            <span className="text-[9px] text-zinc-400 bg-zinc-800 px-1 rounded shrink-0">
-                              Padrão
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className={`h-2 w-2 rounded-full shrink-0 ${acc.expired ? "bg-amber-400" : "bg-emerald-400"}`} />
+                            <span className="font-semibold text-zinc-200 truncate">
+                              {acc.name || acc.username || "Conta Principal"}
                             </span>
+                            {acc.isDefault && (
+                              <span className="text-[9px] text-zinc-400 bg-zinc-800 px-1 rounded shrink-0">
+                                Padrão
+                              </span>
+                            )}
+                          </div>
+                          {(connectedAs || connectedEmail) && (
+                            <p className="text-[10px] text-zinc-400 truncate pl-4 mt-0.5" title={[connectedAs, connectedEmail].filter(Boolean).join(" · ")}>
+                              {connectedAs ? <span className="text-emerald-300/90">{connectedAs}</span> : null}
+                              {connectedAs && connectedEmail ? " · " : null}
+                              {connectedEmail ? <span className="text-sky-300/90">{connectedEmail}</span> : null}
+                            </p>
                           )}
                         </div>
 
@@ -367,7 +379,8 @@ export function SocialConnections() {
                           </button>
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 

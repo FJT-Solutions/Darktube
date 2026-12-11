@@ -234,10 +234,11 @@ def update_profile_auth_status(
     config_path: Path = DEFAULT_CONFIG_PATH,
     in_memory_profile: Optional[Dict[str, Any]] = None,
     identity: Optional[str] = None,
+    email: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Atualiza o estado de autenticacao (apenas booleanos e timestamp, ZERO cookies/senhas/proxies)
-    no arquivo local de perfis e opcionalmente no dicionario em memoria.
+    Atualiza o estado de autenticacao (apenas booleanos, identificador publico, e-mail e timestamp,
+    ZERO cookies/senhas/proxies) no arquivo local de perfis e opcionalmente no dicionario em memoria.
     """
     acc = sanitize_account_id(account_id)
     plat = (platform or "tiktok").strip().lower()
@@ -251,17 +252,25 @@ def update_profile_auth_status(
     cfg = load_local_config(config_path)
     profiles = cfg.setdefault("profiles", {})
 
-    # Keep the last known public handle (display name only) across status refreshes.
+    # Keep the last known public handle and email across status refreshes.
     prev_identity = None
+    prev_email = None
     for src in (profiles.get(acc), in_memory_profile):
         if isinstance(src, dict) and isinstance(src.get("auth_status"), dict):
             prev = src["auth_status"].get(plat)
-            if isinstance(prev, dict) and prev.get("identity"):
-                prev_identity = prev["identity"]
+            if isinstance(prev, dict):
+                if prev.get("identity"):
+                    prev_identity = prev["identity"]
+                if prev.get("email"):
+                    prev_email = prev["email"]
     if identity:
         status_entry["identity"] = str(identity)[:80]
     elif prev_identity and logged_in:
         status_entry["identity"] = prev_identity
+    if email:
+        status_entry["email"] = str(email).strip()[:120]
+    elif prev_email and logged_in:
+        status_entry["email"] = prev_email
 
     if acc in profiles and isinstance(profiles[acc], dict):
         auth_map = profiles[acc].get("auth_status")
@@ -571,6 +580,116 @@ def detect_account_identity(page: Any, context: Any, platform: str) -> Optional[
     return None
 
 
+def read_chrome_profile_email(user_data_dir: Optional[Path]) -> Optional[str]:
+    """
+    Best-effort: le o e-mail da conta Google registrada no arquivo Preferences do perfil Chromium
+    (sem abrir navegador e sem tocar em cookies ou senhas).
+    """
+    if not user_data_dir:
+        return None
+    prefs_path = Path(user_data_dir) / "Default" / "Preferences"
+    if not prefs_path.is_file():
+        return None
+    try:
+        data = json.loads(prefs_path.read_text(encoding="utf-8", errors="ignore"))
+        if not isinstance(data, dict):
+            return None
+        acct_info = data.get("account_info")
+        if isinstance(acct_info, list):
+            for entry in acct_info:
+                if isinstance(entry, dict):
+                    em = str(entry.get("email") or "").strip()
+                    if "@" in em and "." in em:
+                        return em[:120]
+        google_svc = (data.get("google") or {}).get("services") if isinstance(data.get("google"), dict) else None
+        if isinstance(google_svc, dict):
+            em = str(google_svc.get("username") or "").strip()
+            if "@" in em and "." in em:
+                return em[:120]
+        signin_em = str((data.get("signin") or {}).get("allowed_username") or "").strip() if isinstance(data.get("signin"), dict) else ""
+        if "@" in signin_em and "." in signin_em:
+            return signin_em[:120]
+    except Exception:
+        return None
+    return None
+
+
+def detect_account_email(
+    page: Any,
+    context: Any,
+    platform: str,
+    user_data_dir: Optional[Path] = None,
+) -> Optional[str]:
+    """
+    Best-effort: le o e-mail associado a conta logada no perfil (nunca cookies ou senhas).
+    Retorna None quando a plataforma nao expoe o e-mail.
+    """
+    try:
+        if platform == "youtube":
+            disk_email = read_chrome_profile_email(user_data_dir)
+            if disk_email:
+                return disk_email
+            try:
+                if "studio.youtube.com" in (page.url or ""):
+                    avatar = page.locator("#avatar-btn, button#avatar-btn").first
+                    if avatar.count() > 0:
+                        avatar.click(timeout=3000)
+                        page.wait_for_timeout(1200)
+                        found = page.evaluate(
+                            r"""() => {
+                                const el = document.querySelector('#email, yt-formatted-string#email');
+                                if (el && el.innerText && el.innerText.includes('@')) return el.innerText.trim();
+                                const m = (document.body.innerText || '').match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+                                return m ? m[0] : null;
+                            }"""
+                        )
+                        try:
+                            page.keyboard.press("Escape")
+                        except Exception:
+                            pass
+                        if found and "@" in str(found):
+                            return str(found).strip()[:120]
+            except Exception:
+                pass
+            return None
+
+        if platform == "instagram":
+            try:
+                resp = context.request.get(
+                    "https://www.instagram.com/api/v1/accounts/current_user/?edit=true",
+                    headers={"X-IG-App-ID": "936619743392459"},
+                    timeout=15000,
+                )
+                user = (resp.json() or {}).get("user") or {} if resp.ok else {}
+                em = str(user.get("email") or "").strip()
+                if "@" in em:
+                    return em[:120]
+            except Exception:
+                pass
+            return None
+
+        if platform == "tiktok":
+            try:
+                resp = context.request.get(
+                    "https://www.tiktok.com/passport/web/account/info/?aid=1459&app_language=pt-BR&device_platform=web_pc",
+                    timeout=15000,
+                )
+                data = (resp.json() or {}).get("data") or {} if resp.ok else {}
+                em = str(data.get("email") or "").strip()
+                if "@" in em:
+                    return em[:120]
+            except Exception:
+                pass
+            return None
+
+        if platform == "facebook":
+            # Facebook nao expoe o e-mail na home sem navegar para Account Center; evita alterar o fluxo de login.
+            return None
+    except Exception:
+        return None
+    return None
+
+
 def is_logged_in_session(page: Any, context: Any, platform: str) -> bool:
     """Combina deteccao por nome de cookie de sessao ou elemento DOM da pagina logada."""
     current_url = ""
@@ -752,8 +871,8 @@ def _wait_plain_chrome_login(
         except Exception:
             return False
 
-    def read_identity_over_cdp() -> Optional[str]:
-        # Logged in now: borrow the open Chrome over CDP to read the public handle (passport API first, then pages).
+    def read_identity_over_cdp() -> Tuple[Optional[str], Optional[str]]:
+        # Logged in now: borrow the open Chrome over CDP to read the public handle and email.
         try:
             from playwright.sync_api import sync_playwright
             with sync_playwright() as pw:
@@ -761,14 +880,17 @@ def _wait_plain_chrome_login(
                 try:
                     ctx = browser.contexts[0]
                     page = next((pg for pg in ctx.pages if not pg.is_closed()), None) or ctx.new_page()
-                    return detect_account_identity(page, ctx, platform)
+                    ident = detect_account_identity(page, ctx, platform)
+                    em = detect_account_email(page, ctx, platform, user_data_dir=user_data_dir)
+                    return ident, em
                 finally:
                     browser.close()
         except Exception as err:
             print(f"[local-agent] identidade {platform}/cdp falhou: {str(err)[:120]}")
-            return None
+            return None, None
 
     identity: Optional[str] = None
+    email: Optional[str] = None
     status, reason = "timeout", f"timeout_{timeout_sec}s"
     start = time.time()
     last_cdp_check = 0.0
@@ -784,7 +906,7 @@ def _wait_plain_chrome_login(
             if cdp_hit or has_session_cookie_names_in_sqlite(user_data_dir, platform):
                 print(f"[local-agent] Cookie de sessao de {platform.upper()} detectado para @{account_id}; fechando o Chrome.")
                 time.sleep(4)  # let Chrome finish writing the session before it is closed
-                identity = read_identity_over_cdp()
+                identity, email = read_identity_over_cdp()
                 status, reason = "logged_in_now", "login_concluido"
                 break
             if proc.poll() is not None:
@@ -823,7 +945,7 @@ def _wait_plain_chrome_login(
                         proc.kill()
                 except Exception:
                     pass
-    return status, reason, identity
+    return status, reason, identity, email
 
 
 def _login_single_profile_target(
@@ -942,7 +1064,7 @@ def _login_single_profile_target(
     if plat == "tiktok" and executable_path:
         # TikTok blocks the login of a Playwright-driven Chrome. Open a plain Chrome (no automation, no CDP)
         # on the same profile and only watch the cookie DB for a session cookie, like gflow does.
-        status, reason, tt_identity = _wait_plain_chrome_login(
+        status, reason, tt_identity, tt_email = _wait_plain_chrome_login(
             executable_path=executable_path,
             user_data_dir=user_data_dir,
             url=target_url,
@@ -960,9 +1082,10 @@ def _login_single_profile_target(
             config_path=config_path,
             in_memory_profile=profile,
             identity=tt_identity,
+            email=tt_email,
         )
-        if tt_identity:
-            print(f"[local-agent] Conta detectada em {plat.upper()}: {tt_identity}")
+        if tt_identity or tt_email:
+            print(f"[local-agent] Conta detectada em {plat.upper()}: {tt_identity or '-'} ({tt_email or 'sem email'})")
         return {
             "account_id": acc,
             "label": label,
@@ -1026,6 +1149,7 @@ def _login_single_profile_target(
                     except Exception:
                         time.sleep(1.5)
                     identity = detect_account_identity(active_page, context, plat)
+                    email = detect_account_email(active_page, context, plat, user_data_dir=user_data_dir)
                     update_profile_auth_status(
                         account_id=acc,
                         platform=plat,
@@ -1035,9 +1159,10 @@ def _login_single_profile_target(
                         config_path=config_path,
                         in_memory_profile=profile,
                         identity=identity,
+                        email=email,
                     )
-                    if identity:
-                        print(f"[local-agent] Conta detectada em {plat.upper()}: {identity}")
+                    if identity or email:
+                        print(f"[local-agent] Conta detectada em {plat.upper()}: {identity or '-'} ({email or 'sem email'})")
                     if first_check and not force:
                         status = "already_logged_in"
                         reason = "sessao_ativa_confirmada"
@@ -3780,6 +3905,16 @@ def build_heartbeat_payload(
         if needs_login:
             needs_login_accounts.append(acc_id)
 
+        emails_map: Dict[str, str] = {}
+        p_dir = Path(prof.get("user_data_dir") or (PROFILES_BASE_DIR / acc_id))
+        for plat in prof_platforms:
+            st_plat = (prof.get("auth_status") or {}).get(plat)
+            em = st_plat.get("email") if isinstance(st_plat, dict) else None
+            if not em and plat == "youtube":
+                em = read_chrome_profile_email(p_dir)
+            if em:
+                emails_map[plat] = str(em).strip()[:120]
+
         profiles_payload.append({
             "id": acc_id,
             "label": prof.get("label") or acc_id,
@@ -3794,6 +3929,7 @@ def build_heartbeat_payload(
                 if isinstance((prof.get("auth_status") or {}).get(plat), dict)
                 and (prof.get("auth_status") or {}).get(plat, {}).get("identity")
             },
+            "emails": emails_map,
         })
 
     return {

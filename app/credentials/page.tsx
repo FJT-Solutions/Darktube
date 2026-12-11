@@ -250,7 +250,7 @@ export default function CredentialsPage() {
     }
 
     return (
-        <div className="w-full max-w-5xl mx-auto flex flex-col min-h-full p-4 sm:p-6 lg:p-8 animate-in fade-in duration-500">
+        <div className="w-full max-w-7xl mx-auto min-w-0 flex flex-col min-h-full p-4 sm:p-6 lg:p-8 animate-in fade-in duration-500">
             <div className="flex items-center gap-3 sm:gap-4 mb-6 sm:mb-8 shrink-0">
                 <Button
                     variant="ghost"
@@ -294,13 +294,13 @@ export default function CredentialsPage() {
                 </button>
             </div>
 
-            <div className="flex-1 pr-0 sm:pr-2 pb-8">
-                <div className="grid gap-6 sm:gap-8">
+            <div className="flex-1 min-w-0 pb-8">
+                <div className="grid gap-6 sm:gap-8 min-w-0">
                     {/* CONTENT: CANAIS E MÍDIAS */}
                     {activeTab === "media" && (
-                        <div className="space-y-6 sm:space-y-8 animate-in slide-in-from-left-4 duration-300">
+                        <div className="space-y-6 sm:space-y-8 min-w-0 animate-in slide-in-from-left-4 duration-300">
                             {/* REDES SOCIAIS DIRETAS */}
-                            <section>
+                            <section className="min-w-0">
                                 <SocialConnections />
                             </section>
                         </div>
