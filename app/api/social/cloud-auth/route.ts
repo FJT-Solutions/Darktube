@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import crypto from 'crypto';
 import { getCurrentUser } from '@/lib/auth-helpers';
 import { CloudAuthManager } from '@/lib/cloud-auth-manager';
+import { isVpsDirectSocialAllowed, RESIDENTIAL_SOCIAL_REQUIRED_MSG } from '@/lib/residential-guard';
 
 export const dynamic = 'force-dynamic';
 
@@ -33,6 +34,9 @@ export async function POST(req: Request) {
 
     // Inicia o Navegador Visual Remoto
     if (action === 'start') {
+      if (!isVpsDirectSocialAllowed()) {
+        return NextResponse.json({ success: false, error: RESIDENTIAL_SOCIAL_REQUIRED_MSG }, { status: 403 });
+      }
       if (!platform) {
         return NextResponse.json({ success: false, error: 'Plataforma é obrigatória' }, { status: 400 });
       }

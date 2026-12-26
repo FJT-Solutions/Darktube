@@ -12,6 +12,7 @@ import {
   type SocialPublishMode,
 } from '@/lib/social-agent-queue';
 import { getSocialAccounts, saveSocialAccount } from '@/lib/social-accounts';
+import { isVpsDirectSocialAllowed, RESIDENTIAL_SOCIAL_REQUIRED_MSG } from '@/lib/residential-guard';
 
 export const dynamic = 'force-dynamic';
 
@@ -64,6 +65,9 @@ export async function POST(request: Request) {
       }
       const label = String(body.label || body.name || accountId).trim() || accountId;
       const mode: SocialPublishMode = body.mode === 'vps' ? 'vps' : 'extension';
+      if (mode === 'vps' && !isVpsDirectSocialAllowed()) {
+        return NextResponse.json({ success: false, error: RESIDENTIAL_SOCIAL_REQUIRED_MSG }, { status: 403 });
+      }
 
       const savedAccount = await saveSocialAccount(user.id, {
         id: accountId,
@@ -93,6 +97,9 @@ export async function POST(request: Request) {
           { success: false, error: 'mode inválido para a conta. Use "extension", "vps" ou "default".' },
           { status: 400 },
         );
+      }
+      if (rawMode === 'vps' && !isVpsDirectSocialAllowed()) {
+        return NextResponse.json({ success: false, error: RESIDENTIAL_SOCIAL_REQUIRED_MSG }, { status: 403 });
       }
       const platform = String(body.platform || '').toLowerCase();
       const accountId = sanitizeAccountId(String(body.accountId));
@@ -124,6 +131,9 @@ export async function POST(request: Request) {
         { success: false, error: 'publishMode inválido. Use "extension" ou "vps".' },
         { status: 400 },
       );
+    }
+    if (raw === 'vps' && !isVpsDirectSocialAllowed()) {
+      return NextResponse.json({ success: false, error: RESIDENTIAL_SOCIAL_REQUIRED_MSG }, { status: 403 });
     }
     const publishMode = await setUserSocialPublishMode(user.id, raw as SocialPublishMode);
     const accountModes = await getUserAccountPublishModes(user.id);

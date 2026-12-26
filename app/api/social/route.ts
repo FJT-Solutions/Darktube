@@ -319,6 +319,10 @@ export async function POST(req: Request) {
     }
 
     if (action === 'connect' && platform) {
+      const { isVpsDirectSocialAllowed, RESIDENTIAL_SOCIAL_REQUIRED_MSG } = await import('@/lib/residential-guard');
+      if (!isVpsDirectSocialAllowed()) {
+        return NextResponse.json({ success: false, error: RESIDENTIAL_SOCIAL_REQUIRED_MSG }, { status: 403 });
+      }
 
       const authScript = path.resolve(process.cwd(), 'scripts/social-uploader/auth_manager.py');
       if (!fs.existsSync(authScript)) {
@@ -346,6 +350,10 @@ export async function POST(req: Request) {
     }
 
     if (action === 'refresh_facebook_pages') {
+      const { isVpsDirectSocialAllowed, RESIDENTIAL_SOCIAL_REQUIRED_MSG } = await import('@/lib/residential-guard');
+      if (!isVpsDirectSocialAllowed()) {
+        return NextResponse.json({ success: false, error: RESIDENTIAL_SOCIAL_REQUIRED_MSG }, { status: 403 });
+      }
       const getPagesScript = path.resolve(process.cwd(), 'scripts/social-uploader/get_facebook_pages.py');
       const { execSync } = require('child_process');
       const pythonCmd = getPythonCommand();

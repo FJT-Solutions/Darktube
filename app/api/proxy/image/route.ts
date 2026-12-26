@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
+import { isVpsDirectScrapingAllowed, RESIDENTIAL_MEDIA_REQUIRED_MSG } from '@/lib/residential-guard';
 
 export async function GET(request: Request) {
+    if (!isVpsDirectScrapingAllowed()) {
+        return new NextResponse(RESIDENTIAL_MEDIA_REQUIRED_MSG, { status: 403 });
+    }
     const { searchParams } = new URL(request.url);
     const imageUrl = searchParams.get('url');
 

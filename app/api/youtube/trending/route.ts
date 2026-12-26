@@ -1,8 +1,12 @@
 import { NextResponse } from "next/server"
 import YouTube from "youtube-sr"
+import { isVpsDirectScrapingAllowed, RESIDENTIAL_MEDIA_REQUIRED_MSG } from "@/lib/residential-guard"
 
 export async function GET() {
   try {
+    if (!isVpsDirectScrapingAllowed()) {
+      return NextResponse.json({ error: RESIDENTIAL_MEDIA_REQUIRED_MSG }, { status: 403 })
+    }
     const trending = await YouTube.trending()
 
     const videos = trending.map((video) => ({

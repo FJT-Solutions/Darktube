@@ -5,6 +5,7 @@ import path from 'path';
 import fs from 'fs';
 import type { VideoSource } from './types';
 import { detectPlatform } from './utils';
+import { isVpsDirectScrapingAllowed, RESIDENTIAL_MEDIA_REQUIRED_MSG } from './residential-guard';
 
 const execFilePromise = promisify(execFile);
 const execPromise = promisify(exec);
@@ -261,11 +262,18 @@ export const VideoCaptureService = {
             console.log(`[VideoCaptureService] Extracting YouTube metadata via API v3: ${url}`);
             const apiResult = await this.extractYouTubeViaAPI(url);
             if (apiResult) return apiResult;
+            if (!isVpsDirectScrapingAllowed()) {
+                throw new Error(RESIDENTIAL_MEDIA_REQUIRED_MSG);
+            }
             // Fallback to oEmbed if API key missing or quota exceeded
             console.warn(`[VideoCaptureService] YouTube API v3 failed, trying oEmbed`);
             const oEmbedResult = await this.extractYouTubeOEmbed(url);
             if (oEmbedResult) return oEmbedResult;
             return this.extractOpenGraphMetadata(url, source);
+        }
+
+        if (!isVpsDirectScrapingAllowed()) {
+            throw new Error(RESIDENTIAL_MEDIA_REQUIRED_MSG);
         }
         
         // Non-YouTube: use yt-dlp → OpenGraph fallback
@@ -541,6 +549,9 @@ export const VideoCaptureService = {
      *                         Format: [{name, value, domain, path, secure, expirationDate}]
      */
     async downloadFromUrl(url: string, sessionCookies?: Record<string, string>[]): Promise<DownloadResult> {
+        if (!isVpsDirectScrapingAllowed()) {
+            throw new Error(RESIDENTIAL_MEDIA_REQUIRED_MSG);
+        }
         const fileId = urlToId(url);
         const baseTmp = process.env.NODE_ENV === 'production' ? '/app/tmp' : path.join(process.cwd(), 'tmp');
         const outputDir = path.join(baseTmp, 'videos');

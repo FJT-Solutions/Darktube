@@ -6,6 +6,7 @@ import { getCurrentUser } from '@/lib/auth-helpers';
 import { VideoCaptureService } from '@/lib/video-capture';
 import { uploadThumbnail } from '@/lib/storage';
 import { sanitizeVideo, createVideoFromImage } from '@/lib/video-sanitizer';
+import { isVpsDirectScrapingAllowed, RESIDENTIAL_MEDIA_REQUIRED_MSG } from '@/lib/residential-guard';
 
 export async function GET() {
   try {
@@ -69,8 +70,8 @@ export async function POST(req: Request) {
           let thumbUrl = item.thumbnailUrl || item.thumbnail || '';
           const directMedia = item.directMediaUrl || '';
 
-          // 1.A Direct CDN Media URL if provided by extension
-          if (directMedia && directMedia.startsWith('http') && !directMedia.startsWith('blob:')) {
+          // 1.A Direct CDN Media URL if provided by extension (only allowed when VPS direct scraping is enabled)
+          if (isVpsDirectScrapingAllowed() && directMedia && directMedia.startsWith('http') && !directMedia.startsWith('blob:')) {
             try {
               console.log(`[DarkClips Import] Fetching direct media stream: ${directMedia.slice(0, 80)}...`);
               const res = await fetch(directMedia, {
@@ -96,7 +97,7 @@ export async function POST(req: Request) {
           }
 
           // 1.B Download via VideoCaptureService if direct media was not available
-          if (!servedVideoUrl && sourceUrl.startsWith('http') && !sourceUrl.includes('/api/storage/') && !sourceUrl.endsWith('.mp4')) {
+          if (isVpsDirectScrapingAllowed() && !servedVideoUrl && sourceUrl.startsWith('http') && !sourceUrl.includes('/api/storage/') && !sourceUrl.endsWith('.mp4')) {
             try {
               console.log(`[DarkClips Import] Downloading item from source: ${sourceUrl}`);
               const dl = await VideoCaptureService.downloadFromUrl(sourceUrl, sessionCookies?.length ? sessionCookies : undefined);
@@ -125,7 +126,7 @@ export async function POST(req: Request) {
           }
 
           // 1.C Fallback for static posts / images / carousels: generate 12s video from thumbnail image
-          if (!servedVideoUrl && thumbUrl && thumbUrl.startsWith('http')) {
+          if (isVpsDirectScrapingAllowed() && !servedVideoUrl && thumbUrl && thumbUrl.startsWith('http')) {
             try {
               console.log(`[DarkClips Import] Gerando vídeo animado a partir da imagem do post: ${thumbUrl.slice(0, 60)}...`);
               const imgRes = await fetch(thumbUrl, {
@@ -193,6 +194,9 @@ export async function POST(req: Request) {
 
     // ── 2. Process list of raw URLs ──
     if (Array.isArray(urls) && urls.length > 0) {
+      if (!isVpsDirectScrapingAllowed()) {
+        return NextResponse.json({ success: false, error: RESIDENTIAL_MEDIA_REQUIRED_MSG }, { status: 403 });
+      }
       for (const rawUrl of urls) {
         const cleanUrl = rawUrl.trim();
         if (!cleanUrl) continue;

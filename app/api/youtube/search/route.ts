@@ -3,6 +3,7 @@ import YouTube from "youtube-sr"
 import { getOfficialChannelData } from "@/lib/official-youtube"
 import { calculateDarkScore, classifyChannelType, getCPMByNiche, getSocialBladeGrade } from "@/lib/dark-logic"
 import { calculateRemodelingScore, getRemodelingInsight } from "@/lib/intelligence"
+import { isVpsDirectScrapingAllowed, RESIDENTIAL_MEDIA_REQUIRED_MSG } from "@/lib/residential-guard"
 
 export async function GET(request: NextRequest) {
   const searchParams = request.nextUrl.searchParams
@@ -18,6 +19,12 @@ export async function GET(request: NextRequest) {
   }
 
   try {
+    if (!isVpsDirectScrapingAllowed()) {
+      return NextResponse.json(
+        { error: RESIDENTIAL_MEDIA_REQUIRED_MSG },
+        { status: 403 }
+      )
+    }
     if (type === "channel") {
       // Search for channels directly
       const results = await YouTube.search(query, {

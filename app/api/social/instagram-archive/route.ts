@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getFlowAgentUser } from '@/lib/flow-auth';
 import { runInstagramArchive, sanitizeInstagramAccountId, type InstagramArchiveAction } from '@/lib/instagram-archive-runner';
 import { enqueueSocialJob } from '@/lib/social-agent-queue';
+import { isVpsDirectSocialAllowed, RESIDENTIAL_SOCIAL_REQUIRED_MSG } from '@/lib/residential-guard';
 
 export const dynamic = 'force-dynamic';
 
@@ -28,11 +29,17 @@ export async function POST(request: Request) {
     const accountId = sanitizeInstagramAccountId(body.accountId || body.account || 'default');
 
     // Modo Agente Local Residencial: enfileira para o script local no PC do usuário (zero proxy)
-    if (body.mode === 'local_agent') {
+    // Em VPS, nunca executa diretamente pelo IP do datacenter.
+    if (body.mode === 'local_agent' || !isVpsDirectSocialAllowed()) {
       if (action === 'list') {
         return NextResponse.json(
-          { success: false, error: 'Modo local_agent aceita apenas action="archive" ou "unarchive".' },
-          { status: 400 },
+          {
+            success: false,
+            error: !isVpsDirectSocialAllowed()
+              ? RESIDENTIAL_SOCIAL_REQUIRED_MSG
+              : 'Modo local_agent aceita apenas action="archive" ou "unarchive".',
+          },
+          { status: !isVpsDirectSocialAllowed() ? 403 : 400 },
         );
       }
       const job = await enqueueSocialJob(user.id, {

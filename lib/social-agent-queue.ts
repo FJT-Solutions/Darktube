@@ -1,6 +1,7 @@
 import { pool } from '@/lib/db-client';
 import { getUserApiKey, upsertUserApiKey } from '@/lib/database';
 import { findSocialAccountLabel, getSocialAccounts } from '@/lib/social-accounts';
+import { isVpsDirectSocialAllowed } from '@/lib/residential-guard';
 
 export type SocialPublishMode = 'extension' | 'vps';
 export const SOCIAL_PUBLISH_MODE_KEY = 'social_publish_mode';
@@ -8,16 +9,18 @@ export const SOCIAL_ACCOUNT_PUBLISH_MODES_KEY = 'social_account_publish_modes';
 export type AccountPublishModesMap = Record<string, SocialPublishMode>;
 
 export async function getUserSocialPublishMode(userId: string): Promise<SocialPublishMode> {
+  if (!isVpsDirectSocialAllowed()) return 'extension';
   try {
     const val = await getUserApiKey(userId, SOCIAL_PUBLISH_MODE_KEY);
-    return val === 'extension' ? 'extension' : 'vps';
+    return val === 'vps' ? 'vps' : 'extension';
   } catch {
-    return 'vps';
+    return 'extension';
   }
 }
 
 export async function setUserSocialPublishMode(userId: string, mode: SocialPublishMode): Promise<SocialPublishMode> {
-  const normalized: SocialPublishMode = mode === 'extension' ? 'extension' : 'vps';
+  const normalized: SocialPublishMode =
+    mode === 'vps' && isVpsDirectSocialAllowed() ? 'vps' : 'extension';
   await upsertUserApiKey(userId, SOCIAL_PUBLISH_MODE_KEY, normalized);
   return normalized;
 }
@@ -81,6 +84,7 @@ export async function resolveAccountPublishMode(
     accountFallbackMode?: SocialPublishMode;
   },
 ): Promise<SocialPublishMode> {
+  if (!isVpsDirectSocialAllowed()) return 'extension';
   const cleanPlat = String(platform || '').toLowerCase().trim();
   const cleanAcc = sanitizeAccountId(accountId);
   const modes = opts?.accountModes ?? (userId ? await getUserAccountPublishModes(userId) : {});
@@ -91,7 +95,7 @@ export async function resolveAccountPublishMode(
   if (opts?.accountFallbackMode === 'extension' || opts?.accountFallbackMode === 'vps') {
     return opts.accountFallbackMode;
   }
-  return opts?.globalMode ?? (userId ? await getUserSocialPublishMode(userId) : 'vps');
+  return opts?.globalMode ?? (userId ? await getUserSocialPublishMode(userId) : 'extension');
 }
 
 export type SocialPlatform = 'instagram' | 'tiktok' | 'facebook' | 'youtube';
@@ -339,6 +343,42 @@ export async function enqueueSocialJob(
   const status: SocialJobStatus = input.initialStatus || 'pending';
   const finishedAt = status === 'completed' || status === 'failed' ? new Date().toISOString() : null;
   const scheduledFor = input.scheduledFor ? new Date(input.scheduledFor).toISOString() : new Date().toISOString();
+
+  // Trava anti-duplicidade para publish: bloqueia se mesmo videoUrl/basename ou mesmo título já estiver ativo/concluído nessa conta
+  if (input.action === 'publish' && status === 'pending' && !(input.extra as any)?.allow_duplicate) {
+    const rawUrl = String(input.videoUrl || '').trim();
+    const normTitle = String(input.title || '').trim().toLowerCase();
+    const urlBase = rawUrl
+      ? rawUrl.split('?')[0].split('/').pop()?.replace(/_\d{10,13}(?=\.[a-z0-9]+$)/i, '').toLowerCase() || ''
+      : '';
+    const { rows: dupRows } = await pool.query<{ id: string; status: string; video_url: string | null; title: string | null }>(
+      `SELECT id, status, payload->>'videoUrl' AS video_url, payload->>'title' AS title
+         FROM public.social_agent_jobs
+        WHERE user_id = $1
+          AND platform = $2
+          AND account_id = $3
+          AND action = 'publish'
+          AND status IN ('pending', 'running', 'completed')
+        ORDER BY created_at DESC
+        LIMIT 200`,
+      [userId, input.platform, accountId],
+    );
+    for (const d of dupRows) {
+      const existingBase = String(d.video_url || '')
+        .split('?')[0]
+        .split('/')
+        .pop()
+        ?.replace(/_\d{10,13}(?=\.[a-z0-9]+$)/i, '')
+        .toLowerCase() || '';
+      const existingTitle = String(d.title || '').trim().toLowerCase();
+      if (urlBase && existingBase && urlBase === existingBase) {
+        throw new Error(`Bloqueio anti-duplicidade: o vídeo "${urlBase}" já foi publicado ou enfileirado em ${input.platform}/${accountId} (job ${d.id}).`);
+      }
+      if (normTitle.length >= 12 && existingTitle && normTitle === existingTitle) {
+        throw new Error(`Bloqueio anti-duplicidade: o título "${input.title}" já foi publicado ou enfileirado em ${input.platform}/${accountId} (job ${d.id}).`);
+      }
+    }
+  }
 
   // Se vinculado a um post de dark_clips_posts, marca como 'publishing' para o scheduler não duplicar
   if (input.postId && status === 'pending' && input.action === 'publish') {

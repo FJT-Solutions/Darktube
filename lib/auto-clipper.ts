@@ -7,6 +7,7 @@ import { pool } from '@/lib/db-client';
 import { cleanCaptionText, ffmpegBin, srtTime, wrapCaption } from '@/lib/flow-assemble';
 import { formatDeliveryDuration } from '@/lib/render-timing';
 import { uploadMediaFile } from '@/lib/storage';
+import { isVpsDirectScrapingAllowed, RESIDENTIAL_MEDIA_REQUIRED_MSG } from '@/lib/residential-guard';
 import {
   resolveVoiceWithTimestamps,
   type VoiceGender,
@@ -135,6 +136,9 @@ export async function analyzeLiveAudioPeaks(opts: {
       localAudioPath = resolved;
       audioSourceNote = 'Áudio/mídia carregado diretamente sem necessidade de scraping externo.';
     } else {
+      if (!isVpsDirectScrapingAllowed()) {
+        throw new Error(RESIDENTIAL_MEDIA_REQUIRED_MSG);
+      }
       // Link web (YouTube / Twitch / Kick): baixar apenas stream de áudio leve (Audio-First)
       const ytDlp = findYtDlpBinary();
       const outTpl = path.join(tmpDir, 'audio_only.%(ext)s');
@@ -343,6 +347,9 @@ export async function renderAutoLiveClip(input: RenderAutoClipInput): Promise<Re
         { timeout: 180_000, windowsHide: true }
       );
     } else {
+      if (!isVpsDirectScrapingAllowed()) {
+        throw new Error(RESIDENTIAL_MEDIA_REQUIRED_MSG);
+      }
       const ytDlp = findYtDlpBinary();
       sectionPath = path.join(tmpDir, 'clip_section.mp4');
       const secArg = `*${Math.floor(startSec)}-${Math.ceil(startSec + clipDur)}`;

@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { VideoCaptureService } from '@/lib/video-capture';
 import { detectPlatform } from '@/lib/utils';
 import { getCurrentUser } from '@/lib/auth-helpers';
+import { isVpsDirectScrapingAllowed, RESIDENTIAL_MEDIA_REQUIRED_MSG } from '@/lib/residential-guard';
 
 /**
  * POST /api/video/extract
@@ -43,6 +44,9 @@ export async function POST(request: Request) {
         }
 
         const source = detectPlatform(url);
+        if (!isVpsDirectScrapingAllowed() && source !== 'youtube') {
+            return NextResponse.json({ success: false, error: RESIDENTIAL_MEDIA_REQUIRED_MSG, source }, { status: 403 });
+        }
         console.log(`[API /video/extract] Extracting from ${source}: ${url}`);
 
         // Extract metadata using yt-dlp (with OpenGraph fallback)

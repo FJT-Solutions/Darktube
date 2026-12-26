@@ -6,6 +6,7 @@ import { spawn } from 'child_process';
 import { getCurrentUser } from '@/lib/auth-helpers';
 import { getUserApiKey } from '@/lib/database';
 import { enqueueClipperJob, listClipperJobs } from '@/lib/clipper-queue';
+import { isVpsDirectScrapingAllowed, RESIDENTIAL_MEDIA_REQUIRED_MSG } from '@/lib/residential-guard';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
@@ -284,7 +285,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: 'Selecione um perfil para executar.' }, { status: 400 });
       }
       const dry = body?.dry !== false;
-      const useQueue = body?.mode === 'queue' || process.env.CLIPPER_QUEUE_MODE === 'true';
+      const useQueue = !isVpsDirectScrapingAllowed() || body?.mode === 'queue' || process.env.CLIPPER_QUEUE_MODE === 'true';
       if (useQueue) {
         const queued = await enqueueClipperJob({
           userId,
@@ -385,6 +386,12 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'post') {
+      if (!isVpsDirectScrapingAllowed()) {
+        return NextResponse.json(
+          { success: false, error: RESIDENTIAL_MEDIA_REQUIRED_MSG },
+          { status: 403 },
+        );
+      }
       const profile = String(body?.profile || '').trim();
       const safeFile = sanitizeFilename(String(body?.filename || ''));
       if (!profile || !safeFile) {

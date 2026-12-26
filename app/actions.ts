@@ -1091,6 +1091,10 @@ export async function getRecentVideosAction(limit = 12) {
 }
 
 export async function getSmartRecommendationsAction(limit = 12) {
+    const { isVpsDirectScrapingAllowed } = await import("@/lib/residential-guard")
+    if (!isVpsDirectScrapingAllowed()) {
+        return []
+    }
     const YouTube = (await import("youtube-sr")).default
 
     // Helper: search YouTube with fallback

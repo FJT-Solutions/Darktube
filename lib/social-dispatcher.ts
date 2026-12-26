@@ -16,6 +16,7 @@ import {
   type SocialPlatform,
   type SocialPublishMode,
 } from './social-agent-queue';
+import { isVpsDirectSocialAllowed, RESIDENTIAL_SOCIAL_REQUIRED_MSG } from '@/lib/residential-guard';
 
 const activePostDispatches = new Set<string>();
 
@@ -212,7 +213,7 @@ export async function triggerSocialDispatcher(options: DispatchOptions): Promise
   const [allRegisteredAccounts, storedAccountModes, globalPublishMode] = await Promise.all([
     getSocialAccounts(resolvedUserId || undefined).catch(() => [] as SocialAccount[]),
     resolvedUserId ? getUserAccountPublishModes(resolvedUserId).catch(() => ({} as AccountPublishModesMap)) : Promise.resolve({} as AccountPublishModesMap),
-    resolvedUserId ? getUserSocialPublishMode(resolvedUserId).catch(() => 'vps' as SocialPublishMode) : Promise.resolve('vps' as SocialPublishMode),
+    resolvedUserId ? getUserSocialPublishMode(resolvedUserId).catch(() => 'extension' as SocialPublishMode) : Promise.resolve('extension' as SocialPublishMode),
   ]);
 
   const requestedGlobalMode = options.publishMode || remodelData?.publish_mode;
@@ -255,6 +256,8 @@ export async function triggerSocialDispatcher(options: DispatchOptions): Promise
       const effectiveAccountMode: SocialPublishMode =
         !isAgentSupportedPlat || !resolvedUserId
           ? 'vps'
+          : !isVpsDirectSocialAllowed()
+          ? 'extension'
           : requestedGlobalMode === 'extension' || requestedGlobalMode === 'vps'
           ? (perAccMode || requestedGlobalMode)
           : (perAccMode || fallbackGlobalMode);
@@ -319,6 +322,21 @@ export async function triggerSocialDispatcher(options: DispatchOptions): Promise
       .catch(() => {});
     activePostDispatches.delete(post.id);
     return { success: true };
+  }
+
+  if (!isVpsDirectSocialAllowed()) {
+    const errMsg = `${RESIDENTIAL_SOCIAL_REQUIRED_MSG} (Plataformas pendentes: ${remainingVpsPlatforms.join(', ')})`;
+    logger.warn(`[Social Dispatcher] Bloqueado fallback direto na VPS para post ${post.id}: ${errMsg}`, {
+      context: 'Scheduler',
+    });
+    await pool
+      .query(
+        `UPDATE public.dark_clips_posts SET status = 'failed', error_message = $1 WHERE id = $2`,
+        [errMsg, post.id],
+      )
+      .catch(() => {});
+    activePostDispatches.delete(post.id);
+    return { success: false, error: errMsg };
   }
 
   targetAccounts = remainingVpsPlatforms;
