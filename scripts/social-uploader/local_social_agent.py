@@ -34,6 +34,7 @@ Comandos de gerenciamento de perfis (modelo gflow):
 import argparse
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -63,6 +64,7 @@ PROFILES_BASE_DIR = SESSIONS_DIR / "profiles"
 TEMP_MEDIA_DIR = SESSIONS_DIR / "temp"
 DEFAULT_CONFIG_PATH = SESSIONS_DIR / "local_agent_profiles.json"
 TOKEN_FILE_PATH = SESSIONS_DIR / "local_agent_token.json"
+PUBLISHED_LEDGER_PATH = SESSIONS_DIR / "published_ledger.json"
 ARCHIVE_SCRIPT = SCRIPT_DIR / "instagram_archive.py"
 
 ALL_PLATFORMS = ["instagram", "tiktok", "facebook", "youtube"]
@@ -538,7 +540,7 @@ def detect_account_identity(page: Any, context: Any, platform: str) -> Optional[
             handle = data.get("username") or data.get("unique_id")
             return "@" + handle if handle else None
 
-        strategies = [("passport", tt_passport), ("state", tt_state), ("profile", tt_profile_redirect), ("nav", tt_nav), ("link", tt_avatar_link)]
+        strategies = [("state", tt_state), ("profile", tt_profile_redirect), ("nav", tt_nav), ("link", tt_avatar_link), ("passport", tt_passport)]
     elif platform == "facebook":
         def fb_h1() -> Optional[str]:
             page.goto("https://www.facebook.com/me", timeout=30000)
@@ -2106,6 +2108,114 @@ def parse_last_json_block(text: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def compute_file_sha256(file_path: Path) -> str:
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def normalize_media_key(video_url: str) -> str:
+    raw = (video_url or "").strip().split("?")[0].replace("\\", "/")
+    if not raw:
+        return ""
+    base = raw.rsplit("/", 1)[-1]
+    base = re.sub(r"_\d{10,13}(?=\.[a-z0-9]+$)", "", base, flags=re.I)
+    return base.lower()
+
+
+def load_published_ledger() -> List[Dict[str, Any]]:
+    if not PUBLISHED_LEDGER_PATH.exists():
+        return []
+    try:
+        data = json.loads(PUBLISHED_LEDGER_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def record_published_ledger(
+    platform: str,
+    account_id: str,
+    video_url: str,
+    title: str,
+    job_id: str,
+    sha256: Optional[str] = None,
+) -> None:
+    entries = load_published_ledger()
+    entries.append({
+        "platform": platform.lower(),
+        "account_id": sanitize_account_id(account_id),
+        "media_key": normalize_media_key(video_url),
+        "video_url": video_url,
+        "title": (title or "").strip().lower(),
+        "sha256": sha256 or "",
+        "job_id": job_id,
+        "published_at": datetime.now(timezone.utc).isoformat(),
+    })
+    PUBLISHED_LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PUBLISHED_LEDGER_PATH.write_text(json.dumps(entries[-1000:], indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def check_duplicate_publish_guard(
+    platform: str,
+    account_id: str,
+    video_url: str,
+    title: str,
+    video_file: Path,
+    allow_duplicate: bool = False,
+) -> Optional[str]:
+    if allow_duplicate:
+        return None
+    plat = platform.lower()
+    acc = sanitize_account_id(account_id)
+    media_key = normalize_media_key(video_url)
+    norm_title = (title or "").strip().lower()
+    file_hash = compute_file_sha256(video_file)
+    for item in load_published_ledger():
+        if str(item.get("platform") or "").lower() != plat:
+            continue
+        if sanitize_account_id(str(item.get("account_id") or "")) != acc:
+            continue
+        if file_hash and item.get("sha256") and item.get("sha256") == file_hash:
+            return f"BLOQUEIO ANTI-DUPLICIDADE: arquivo MP4 identico (sha256={file_hash[:12]}) ja publicado em {plat}/{acc}."
+        if media_key and item.get("media_key") and item.get("media_key") == media_key:
+            return f"BLOQUEIO ANTI-DUPLICIDADE: video '{media_key}' ja publicado anteriormente em {plat}/{acc}."
+        if len(norm_title) >= 12 and item.get("title") and item.get("title") == norm_title:
+            return f"BLOQUEIO ANTI-DUPLICIDADE: titulo '{title}' ja publicado anteriormente em {plat}/{acc}."
+    return None
+
+
+def check_video_qa_before_publish(video_file: Path) -> Optional[str]:
+    """Bloqueia videos sem audio, muito curtos ou com tela preta/vazia dominante."""
+    try:
+        pr = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "json", str(video_file)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+        )
+        info = json.loads(pr.stdout or "{}")
+        dur = float((info.get("format") or {}).get("duration") or 0)
+        streams = info.get("streams") or []
+        has_v = any(s.get("codec_type") == "video" for s in streams)
+        has_a = any(s.get("codec_type") == "audio" for s in streams)
+        if not has_v or dur < 4.0:
+            return f"BLOQUEIO QA: video invalido ou curto demais ({dur:.1f}s)."
+        if not has_a:
+            return "BLOQUEIO QA: video sem trilha de audio."
+
+        bd = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-i", str(video_file), "-vf", "blackdetect=d=1.5:pix_th=0.12", "-an", "-f", "null", "-"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=35,
+        )
+        black_total = sum(float(m) for m in re.findall(r"black_duration:([\d.]+)", bd.stderr or ""))
+        if dur > 0 and (black_total / dur) >= 0.55:
+            return f"BLOQUEIO QA: tela preta/vazia dominante ({black_total:.1f}s de {dur:.1f}s)."
+    except Exception as e:
+        return f"BLOQUEIO QA: falha ao auditar video ({e})."
+    return None
+
+
 def download_job_video(
     video_url: str,
     base_url: str,
@@ -2834,8 +2944,11 @@ def _complete_youtube_studio_wizard(
     if yt_desc:
         desc_box = scope.locator("#description-textarea #textbox").first
         if desc_box.count() > 0:
-            desc_box.scroll_into_view_if_needed()
-            desc_box.click(timeout=10000)
+            try:
+                desc_box.scroll_into_view_if_needed()
+                desc_box.click(timeout=10000)
+            except Exception:
+                desc_box.click(force=True, timeout=5000)
             page.wait_for_timeout(250)
             page.keyboard.press("Control+A")
             page.keyboard.press("Backspace")
@@ -3252,7 +3365,7 @@ def _interact_browser_flow(
 
     if platform == "instagram" and action == "publish":
         dismiss_platform_overlays(page, "instagram", steps)
-        create_btn = page.locator('a[href*="/create"], svg[aria-label="Nova publicação"], svg[aria-label="New post"], text="Criar", text="Create"').first
+        create_btn = page.locator('a[href*="/create"], svg[aria-label="Nova publicação"], svg[aria-label="New post"], a:has-text("Criar"), span:has-text("Criar"), a:has-text("Create"), span:has-text("Create")').first
         if create_btn.count() == 0:
             if dry_run:
                 steps.append("ensaio: tela do Instagram Web aberta no perfil persistente (sem clique final)")
@@ -3640,6 +3753,14 @@ def execute_browser_job(
 
     video_file: Optional[Path] = None
     thumb_file: Optional[Path] = None
+    extra_meta = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
+    if action == "publish" and not dry_run:
+        if extra_meta.get("require_approval") is True and extra_meta.get("approved") is not True:
+            return {
+                "ok": False,
+                "dryRun": dry_run,
+                "error": "AGUARDANDO REVISAO: job exige aprovacao humana (require_approval=true) antes da postagem.",
+            }
     if action == "publish":
         video_file, dl_err = download_job_video(
             str(payload.get("videoUrl") or ""),
@@ -3652,6 +3773,20 @@ def execute_browser_job(
             return {"ok": False, "dryRun": dry_run, "error": dl_err}
         if video_file:
             steps.append(f"midia local pronta: {video_file.name} ({video_file.stat().st_size} bytes)")
+            if not dry_run:
+                dup_err = check_duplicate_publish_guard(
+                    platform=platform,
+                    account_id=account_id,
+                    video_url=str(payload.get("videoUrl") or ""),
+                    title=str(payload.get("title") or ""),
+                    video_file=video_file,
+                    allow_duplicate=bool(extra_meta.get("allow_duplicate")),
+                )
+                if dup_err:
+                    return {"ok": False, "dryRun": dry_run, "error": dup_err}
+                qa_err = check_video_qa_before_publish(video_file)
+                if qa_err:
+                    return {"ok": False, "dryRun": dry_run, "error": qa_err}
         else:
             steps.append("ensaio: midia validada via payload (sem download obrigatorio no ensaio)")
         thumb_file = download_job_thumbnail(
@@ -3911,6 +4046,7 @@ def execute_browser_job(
                     "needsLogin": False,
                     "ready": flow_res.get("ready"),
                     "publishedUrl": flow_res.get("publishedUrl"),
+                    "videoSha256": compute_file_sha256(video_file) if video_file and video_file.is_file() else "",
                     "steps": steps,
                 },
             }
@@ -4144,6 +4280,20 @@ def run_cycle(
             )
         if outcome.get("needsLogin") or (isinstance(outcome.get("result"), dict) and outcome["result"].get("needsLogin")):
             auth_changed = True
+
+        if outcome.get("ok") and not dry_run and str(job.get("action") or "").lower() == "publish":
+            try:
+                p_obj = job.get("payload") or {}
+                record_published_ledger(
+                    platform=str(job.get("platform") or ""),
+                    account_id=acc_id,
+                    video_url=str(p_obj.get("videoUrl") or ""),
+                    title=str(p_obj.get("title") or ""),
+                    job_id=job_id,
+                    sha256=(outcome.get("result") or {}).get("videoSha256") if isinstance(outcome.get("result"), dict) else None,
+                )
+            except Exception as led_err:
+                print(f"[local-agent] Aviso ao gravar published_ledger: {led_err}", file=sys.stderr)
 
         api_request(
             base_url,

@@ -99,16 +99,25 @@ export async function POST(request: Request) {
               prof.needsLoginPlatforms.length > 0
                 ? prof.needsLoginPlatforms.includes(plat)
                 : Boolean(prof.needsLogin);
-            const connectedAs = prof.identities[plat] || found?.extra?.connectedAs;
+            const liveIdentity = prof.identities[plat]?.trim() || '';
+            const connectedAs = liveIdentity || found?.extra?.connectedAs;
             const connectedEmail = prof.emails[plat] || found?.extra?.connectedEmail;
+            const shouldRefreshName =
+              Boolean(liveIdentity) &&
+              (!found?.name ||
+                isGenericSocialAccountName(found.name) ||
+                found.name.startsWith('@') ||
+                found.name === prof.label ||
+                (Boolean(found.extra?.connectedAs) && found.name === found.extra?.connectedAs));
             const nextName =
-              connectedAs && (!found?.name || isGenericSocialAccountName(found.name))
-                ? connectedAs
-                : found?.name || prof.label || `${plat.toUpperCase()} (${prof.id})`;
+              shouldRefreshName
+                ? liveIdentity
+                : found?.name || connectedAs || prof.label || `${plat.toUpperCase()} (${prof.id})`;
             const nextUsername =
-              connectedAs && (!found?.username || found.username === 'default' || found.username === prof.id)
+              liveIdentity ||
+              (connectedAs && (!found?.username || found.username === 'default' || found.username === prof.id)
                 ? connectedAs
-                : found?.username || (prof.id !== 'default' ? prof.id : undefined);
+                : found?.username || (prof.id !== 'default' ? prof.id : undefined));
             if (
               !found ||
               !found.connected ||
